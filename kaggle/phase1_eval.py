@@ -67,10 +67,18 @@ else:
         if hits:
             libcuda = hits[0]
             break
+    if not libcuda:
+        found = subprocess.run("ldconfig -p | grep -o '/.*libcuda\\.so[.0-9]*' | head -1; "
+                               "find / -name 'libcuda.so*' -not -path '/proc/*' 2>/dev/null | head -3",
+                               shell=True, capture_output=True, text=True).stdout.split()
+        libcuda = found[0] if found else None
     log_event(stage="cuda-detect", nvcc=nvcc, cuda_root=cuda_root, libcuda=libcuda)
     extra = f"-DCMAKE_CUDA_COMPILER={nvcc} -DCUDAToolkit_ROOT={cuda_root} " if nvcc else ""
     if libcuda:
         extra += f"-DCUDA_cuda_driver_LIBRARY={libcuda} "
+    else:
+        # No driver library at build time: skip the direct libcuda link (VMM pool off, legacy pool on).
+        extra += "-DGGML_CUDA_NO_VMM=ON "
     sh("cd /tmp/llama.cpp && cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 "
        f"-DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release {extra}> /tmp/cmake.log 2>&1 "
        "|| (tail -40 /tmp/cmake.log; false)")
