@@ -53,8 +53,27 @@ else:
     t0 = time.time()
     sh(f"git clone -q --depth 1 https://github.com/ggml-org/llama.cpp /tmp/llama.cpp")
     sh("cd /tmp/llama.cpp && git log -1 --format='%h %cd'")
+    # Kaggle images do not always expose the CUDA toolkit in a way CMake's FindCUDAToolkit
+    # resolves (CUDA::cuda_driver missing). Locate nvcc and libcuda (real or stub) explicitly.
+    nvccs = sorted(glob.glob("/usr/local/cuda*/bin/nvcc")) or [shutil.which("nvcc") or ""]
+    nvcc = nvccs[-1]
+    cuda_root = os.path.dirname(os.path.dirname(nvcc)) if nvcc else "/usr/local/cuda"
+    os.environ["PATH"] = os.path.join(cuda_root, "bin") + ":" + os.environ["PATH"]
+    libcuda = None
+    for pat in ["/usr/lib/x86_64-linux-gnu/libcuda.so*", "/usr/lib64-nvidia/libcuda.so*", "/usr/lib64/libcuda.so*",
+                f"{cuda_root}/lib64/stubs/libcuda.so", f"{cuda_root}/targets/x86_64-linux/lib/stubs/libcuda.so",
+                "/usr/local/cuda*/**/stubs/libcuda.so"]:
+        hits = sorted(glob.glob(pat, recursive=True))
+        if hits:
+            libcuda = hits[0]
+            break
+    log_event(stage="cuda-detect", nvcc=nvcc, cuda_root=cuda_root, libcuda=libcuda)
+    extra = f"-DCMAKE_CUDA_COMPILER={nvcc} -DCUDAToolkit_ROOT={cuda_root} " if nvcc else ""
+    if libcuda:
+        extra += f"-DCUDA_cuda_driver_LIBRARY={libcuda} "
     sh("cd /tmp/llama.cpp && cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 "
-       "-DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release > /tmp/cmake.log")
+       f"-DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release {extra}> /tmp/cmake.log 2>&1 "
+       "|| (tail -40 /tmp/cmake.log; false)")
     sh("cd /tmp/llama.cpp && cmake --build build -j4 --target llama-server llama-bench > /tmp/build.log 2>&1 "
        "|| (tail -50 /tmp/build.log; false)")
     server_bin = "/tmp/llama.cpp/build/bin/llama-server"
