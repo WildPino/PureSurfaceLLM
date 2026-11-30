@@ -28,3 +28,4 @@ bench/raw/
 .vscode/
 *.swp
 Thumbs.db
+bench/kaggle/
