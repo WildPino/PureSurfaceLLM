@@ -26,6 +26,7 @@ pesi in un'unica copia in memoria unificata.
 ## Fonti principali
 
 - Ternary Bonsai 2.5 27B: https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF
+- openset-llm (Bonsai su CPU x86, 17–20 t/s con MTP): https://github.com/opensetlabs/openset-llm
 - CAT-Q (ternario post-training): https://arxiv.org/abs/2606.26650 · ScaleQ-1.58: https://arxiv.org/abs/2608.01078
 - Qwen3.5-9B model card e config: https://huggingface.co/Qwen/Qwen3.5-9B
 - Gemma 4 model card: https://gemma.ai/models/gemma-4/model-card/

@@ -76,6 +76,11 @@ Driver OpenCL già registrato: `OpenCL_adreno.dll`.
 
 ## Se vince Bonsai ternario (modello A): i kernel da scrivere
 
+**Riferimento da studiare:** [openset-llm](https://github.com/opensetlabs/openset-llm) (MIT): `kernels/ptq1-*.inc` (AVX-512 VBMI / AVX2),
+`patches/0003-x1-speculation.patch` (MTP), `patches/0007-resume.patch` (ripresa del prompt). Tutto è x86. Il lavoro è tradurre le
+idee in NEON (`vpermb` → `TBL`, VNNI → `SDOT`) e adattarle a Oryon, che ha 4 pipe NEON da 128 bit e 10 core veri.
+Se riusiamo il loro codice, va conservata la licenza MIT con l'attribuzione.
+
 - **GEMV ternario.** Ogni peso è −1/0/+1 con una scala ogni 128. Due strade da confrontare in Fase 0:
   - **LUT (stile T-MAC)**: per gruppi di 4 attivazioni si precalcolano le 81 combinazioni possibili
     (oppure 16 con la decomposizione segno/presenza), e i trit fanno da indici per `TBL` NEON. Niente moltiplicazioni.

@@ -22,7 +22,8 @@
 | IFEval | 90,8 | — | 91,5 |
 | Media 16 bench | 82,12 contro 84,32 FP16 (**97,4%**) | — | — |
 | Byte/token (decode) | ~5,6 GB | ~1,7–2,6 GB | ~4,7 GB |
-| Decode stimato (kernel nostro, prima di MTP) | ~12–16 t/s | ~35–45 t/s | ~19 t/s |
+| Decode stimato (kernel nostro, prima di MTP) | ~15–17 t/s | ~35–45 t/s | ~19 t/s |
+| Decode stimato con MTP | **~28–32 t/s** | da misurare | ~30 t/s |
 | MTP | sì (file `-mtp.gguf`, 1,5–1,8× dichiarato) | drafter separato (Google: "may not yield speedups" senza molto parallelismo) | sì, integrato |
 | **Prefill** (FLOP/token) | ~51 GFLOP → **~60–100 t/s** 😬 | ~7,6 GFLOP → ~400–600 t/s | ~16 GFLOP → ~200–400 t/s |
 | Licenza | Apache 2.0 | Apache 2.0 | Apache 2.0 |
@@ -51,6 +52,41 @@ Una prova indipendente (MODEL magazine, llama.cpp stock, solo CPU) ha misurato *
   bisogna applicare la stessa trasformata alle attivazioni.
 - Il formato Q2_0 gira su llama.cpp stock (build ≥ b11556). PTQ1_0 (il più compatto) richiede il fork PrismML,
   che però ha kernel solo per CUDA e Metal: **su ARM CPU non c'è niente di ottimizzato**.
+
+## Riferimento esterno: openset-llm (x86, novembre 2026)
+
+[openset-llm](https://github.com/opensetlabs/openset-llm) (MIT) fa girare **Bonsai-2-27B PTQ1_0 (5,95 GB)** solo su CPU x86,
+con patch al fork PrismML di llama.cpp. Numeri loro, dal README:
+
+| Macchina | Decode normale | Con MTP (speculativo) | Prefill pp512 |
+|---|---|---|---|
+| Ice Lake, 8 vCPU / 8 GB | 9–10 t/s | **17–20 t/s** | 44–49 t/s |
+| Zen 4 EPYC, 8 vCPU | — | 21 t/s | ~40 t/s |
+| Zen 5 EPYC, 8 vCPU | ~22 t/s | **35–36 t/s** | — |
+
+Cosa ci dice:
+- **Funziona già quello che vogliamo fare**: kernel ternari scritti a mano + MTP (accettazione ~0,75, circa 1,9×)
+  + ripresa del prompt da stati salvati su disco. La qualità resta invariata (GSM8K 39/40, PPL identica).
+- **Su ARM non c'è niente**: per ARM64 usano il kernel generico del fork, con la nota "builds; untested". I loro kernel
+  usano AVX-512 VBMI (`vpermb` come tabella di lookup), e su NEON l'equivalente è `TBL`. **Portarli e migliorarli per
+  Oryon è il nostro contributo.**
+- **Il prefill è davvero il punto debole** (~45 t/s su x86, e loro stessi scrivono "50 minuti" per un prompt da 64k).
+  La loro soluzione è la ripresa del prompt da stati salvati, che va nel nostro piano (Fase 4).
+
+### Quanto può andare veloce davvero (Bonsai, denso)
+
+Ogni passo del modello legge ~5,6 GB. È un limite fisico, valido con qualsiasi kernel:
+
+| | Passi/s del modello | × token accettati per passo | = token/s |
+|---|---|---|---|
+| Limite teorico (135 GB/s) | 24 | — | — |
+| Realistico (85–95 GB/s) | **15–17** | 1 (senza speculativo) | 15–17 |
+| + MTP come openset (~1,9×) | 15–17 | ~1,9 | **~28–32** |
+| + draft ad albero / lookup su codice e riscritture | 15–17 | 2,2–2,5 (dipende dal testo) | 33–40 sui testi favorevoli |
+
+"Memoria separata" o "unificata" non cambia questi conti: la CPU legge comunque dalla LPDDR5x. La memoria
+unificata conta solo per far lavorare CPU e GPU sugli stessi pesi senza copie (prefill). Per andare **ben oltre i ~30–40 t/s**
+servono meno byte per passo, cioè un MoE come Gemma 4 (~2 GB/passo → 45+ t/s), al prezzo di un po' di intelligenza.
 
 ## Il punto di Windows che "fa spazio"
 
