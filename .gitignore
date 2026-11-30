@@ -1,0 +1,30 @@
+# Pesi e modelli (troppo grandi per git)
+*.gguf
+*.safetensors
+*.psw
+*.bin
+models/
+
+# Build
+build/
+out/
+*.obj
+*.pdb
+*.ilk
+*.exe
+*.dll
+*.lib
+
+# Python
+__pycache__/
+.venv/
+*.pyc
+
+# Risultati grezzi locali (i riassunti vanno in bench/RESULTS.md)
+bench/raw/
+
+# Editor / OS
+.vs/
+.vscode/
+*.swp
+Thumbs.db
