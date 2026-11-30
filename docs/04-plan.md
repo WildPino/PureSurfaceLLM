@@ -1,0 +1,114 @@
+# 04 — Phased plan with validation gates
+
+Rule: **no phase starts until the previous gate has passed with numbers written down** in `bench/RESULTS.md`. If a gate
+fails, we go back or change direction. No moving on by gut feeling.
+
+Duration: MVP in **2 weeks** (Phases 0–3), complete in **4 weeks** (Phases 4–5).
+
+---
+
+## Phase 0 — Measurements and setup (days 1–2)
+
+Goal: replace the estimates in 01-hardware.md with measured numbers.
+
+- [ ] Toolchain: LLVM ARM64 (clang-cl) + Ninja. Native ARM64 build of llama.cpp (CPU + Adreno OpenCL).
+- [ ] Bandwidth microbenchmarks: CPU (STREAM-like, 1→10 threads, per cluster) and GPU (OpenCL, buffer vs. image).
+- [ ] Compute peaks: SDOT/SMMLA loops on the CPU, FP16/INT8 dot on the GPU.
+- [ ] Thermal test: 10 minutes of sustained load to see whether and how much clocks drop.
+- [ ] Stock `llama-bench` (build ≥ b11556) on these models → pp512, tg128, tg at 16k/32k depth, CPU vs. OpenCL:
+  - Ternary Bonsai 2.5 27B Q2_0;
+  - Gemma 4 26B-A4B Q3/Q4 with mmap, two runs: everything in RAM, and limited RAM (experts from the SSD);
+  - Qwen3.5-9B Q4_K_M as a reference.
+- [ ] Ternary kernel microbenchmark: how many weights/cycle a NEON ternary GEMV (LUT/TBL and SDOT) can do relative to
+      bandwidth. If compute rather than bandwidth is the limit, Bonsai decode stays below the estimates.
+
+**Gate G0**: effective CPU bandwidth ≥ 80 GB/s; baselines for all three models recorded. If bandwidth is much lower
+(< 60 GB/s), the whole speed budget gets revisited.
+
+## Phase 1 — Validate the model choice (days 2–5) · Kaggle
+
+Goal: pick **model + quantization** from data, not from online leaderboards.
+
+- [ ] Kaggle (llama.cpp CUDA on 2×T4): Q8_0 reference logits on ~300 prompts (Italian, code, reasoning, chat).
+- [ ] **KL divergence and top-1 agreement** of the candidate quantizations against the reference.
+- [ ] Task evals (Kaggle, same GGUFs): subsets of GPQA-D, MMLU-Pro, LiveCodeBench, IFEval, plus ~50 judged Italian
+      prompts. With and without thinking.
+- [ ] Same evals for A (Bonsai 2.5 Q2_0) and B (Gemma 4 26B-A4B: Q4_K_M, a 3 bpw mix, 20–25% REAP + 3 bpw). For Bonsai,
+      independently check the claimed "97% of FP16".
+- [ ] imatrix / per-tensor sensitivity (B only: Bonsai is already quantized and stays untouched).
+- [ ] Usage profile: measure the typical length of real prompts. It decides how much A's slow prefill matters.
+
+**Gate G1**: a signed-off choice of **one** model, since the runtime is specialized. A wins if its quality holds up and
+prefill with a prefix cache is acceptable for real use. B wins if the quality gap is small and speed on long prompts is
+needed. C only if both A and B fail.
+
+## Phase 2 — Runtime v0: correct CPU decode (days 5–11)
+
+- [ ] GGUF → `.psw` converter: layout reordered for the chosen kernels, chunks ≤128 MB, mmap.
+- [ ] Single-model C/C++ engine: embedding, RMSNorm, the model's attention/linear-attention blocks, FFN/MoE, `lm_head`,
+      sampling. The tokenizer is reused (llama.cpp or `tokenizers`), not rewritten.
+- [ ] Layer-by-layer verification against llama.cpp/HF (tensor dumps, tolerances).
+- [ ] GEMV kernels, fusions, persistent thread pool, large pages.
+
+**Gate G2**: top-1 agreement ≥ 99% with llama.cpp on the same weights; decode **≥ the llama.cpp baseline**, aiming at
+≥ 85% of the bandwidth measured in G0.
+
+## Phase 3 — Decode multipliers (days 10–16)
+
+- [ ] Speculative decoding with the **MTP head** (draft 1–3 tokens, batched verification).
+- [ ] Reduced vocabulary (~32k most frequent tokens) for the draft only (FR-Spec): drafting becomes nearly free.
+- [ ] Q8 KV cache.
+- [ ] Final quantization mix from Phase 1 (if B).
+
+**Gate G3 (= MVP, end of week 2)**: on real Italian chats and code, **effective speed ≥ 1.5× the G0 baseline** with
+output identical to non-speculative decoding (greedy) or statistically equivalent (sampling).
+
+## Phase 4 — Prefill and long context (days 15–23)
+
+- [ ] Prefill GEMM: A) CPU i8mm (SMMLA) and B) zero-copy Adreno OpenCL. Chosen with the G0 data.
+- [ ] Split-K attention for 32k, Q8 KV.
+- [ ] **Prefix cache**: snapshots of KV + linear-attention state on disk/RAM, so system prompts and documents are never
+      prefilled twice.
+
+**Gate G4**: prefill ≥ 2.5× the baseline; a 32k prompt with measured TTFT; decode at 32k ≥ 80% of decode at empty
+context.
+
+## Phase 5 — Real use and wrap-up (days 22–28)
+
+- [ ] HTTP server with a `/v1/chat/completions` API (streaming), chat template, tool calling.
+- [ ] Final report: table baseline → v0 → MTP → prefill, with quality at every step.
+
+**Gate G5**: one week of daily use with no crashes; final numbers reproducible with a single script.
+
+## Phase 6 — Only if time allows
+
+- Hexagon NPU for prefill.
+- Quantization "healing" with LoRA/distillation from the bf16 model's logits (Kaggle).
+- The other candidate model as a second engine.
+
+---
+
+## Kaggle budget (90 h/week, 2×T4)
+
+| Use | Estimated hours | Phase |
+|---|---|---|
+| Reference logits + KL for 4–6 quantizations | ~8 h | 1 |
+| Task evals (thinking = many tokens) | ~30–40 h | 1, 3 |
+| imatrix / per-tensor sensitivity | ~5 h | 1 |
+| Track B: REAP + quantization + MoE evals | ~25–35 h | 1 |
+| (Optional) quality-recovery LoRA | ~30 h | 6 |
+
+T4 note: no native bf16. The reference is built from Q8_0 GGUFs on llama.cpp CUDA (practically lossless), not from
+transformers in fp16, which risks overflows on Qwen/Gemma.
+
+## Main risks
+
+| Risk | Impact | Mitigation |
+|---|---|---|
+| Real bandwidth of the 10-core part lower than expected | speed | measured in G0 before anything else |
+| Surface thermal throttling | sustained speed | 10-minute test in G0; optimize for the steady state |
+| RAM taken by Windows and apps | crashes / swapping | ≤ 8.5 GB budget, mmap, measured allocations |
+| DeltaNet kernel is new with few references | correctness | llama.cpp/HF oracle, layer by layer |
+| Ternary GEMV compute-bound on 128-bit NEON | speed | microbenchmark in G0 before committing |
+| Low MTP acceptance on our prompts | smaller Phase 3 gain | measured immediately; tree drafting as an option |
+| Zero-copy GPU prefill needs different layouts | complexity | data-driven decision in G0/G4; CPU i8mm fallback |

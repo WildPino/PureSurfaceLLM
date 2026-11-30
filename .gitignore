@@ -1,4 +1,4 @@
-# Pesi e modelli (troppo grandi per git)
+# Weights and models (too large for git)
 *.gguf
 *.safetensors
 *.psw
@@ -20,7 +20,7 @@ __pycache__/
 .venv/
 *.pyc
 
-# Risultati grezzi locali (i riassunti vanno in bench/RESULTS.md)
+# Raw local results (summaries go in bench/RESULTS.md)
 bench/raw/
 
 # Editor / OS
