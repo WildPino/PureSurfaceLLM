@@ -117,6 +117,14 @@ int main(int argc, char **argv) {
     int reps = argc > 2 ? atoi(argv[2]) : 5;
     size_t total = mib << 20;
 
+    // Opt out of EcoQoS (Windows may throttle non-foreground processes) and raise priority.
+    PROCESS_POWER_THROTTLING_STATE pt = {0};
+    pt.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    pt.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    pt.StateMask = 0;
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pt, sizeof(pt));
+    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     int maxt = (int)si.dwNumberOfProcessors;
