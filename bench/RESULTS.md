@@ -97,4 +97,62 @@ Findings:
 - **Gemma 4 26B-A4B runs while larger than free RAM** (12 GB of weights, 8.5 GB free), at ~9.7 t/s decode. The MoE +
   mmap story holds up. Its bandwidth limit is ~40 t/s, so it is far from saturated. Whether that is paging or kernels
   still has to be measured, with disk reads tracked during the run.
-- Not run yet: long-context depth (16k/32k), PTQ1_0 on the PrismML fork, and the NEON ternary GEMV microbenchmark.
+### P0.4 — Thermal behavior under sustained load (2026-11-30)
+
+Qwen3.5-9B Q4_K_M, CPU, 10 threads, pp512 repeated 80 times back-to-back with no warm-up (~10 minutes of continuous
+compute at full load).
+
+| Window | pp512 mean (t/s) | min–max |
+|---|---:|---:|
+| 0–55 s | 76.0 | 63.7–102.8 |
+| 55–171 s | 70.8 | 64.4–76.2 |
+| 171–571 s (7 windows) | 71.0–72.1 | 68.4–78.7 |
+
+**No meaningful throttling**: after a short initial burst, throughput settles ~6% lower and stays flat for 10 minutes.
+We optimize for the steady state (~72 t/s here).
+
+### P0.5 — NEON ternary GEMV microbenchmark (2026-11-30)
+
+[`bench/ternary/tgemv.c`](ternary/tgemv.c): a first, straightforward kernel. 2 bits per trit in our own interleaved
+layout (one 16-byte load → 4 × 16 weights with shift/mask), `SDOT` against int8 activations, the `dot(code,x) − sum(x)`
+trick, and one fp16 scale per 128 weights. 1 GiB matrix (K = 5120, 838,860 rows), streamed from DRAM, rows split across
+threads, best of 5. Correctness against a scalar reference: max relative error 4e-6. clang 23, `-O3 -march=armv8.7-a`.
+
+| Threads | GB/s (weights + scales) | G weights/s | Weights/cycle/core |
+|---:|---:|---:|---:|
+| 1 | 16.1 | 60.5 | 17.8 |
+| 2 | 30.0 | 112.9 | 16.6 |
+| 4 | 63.5 | 239.0 | 17.6 |
+| 5 | 79.6 | 299.5 | 17.6 |
+| 6 | 84.3 | 317.4 | 15.6 |
+| 7 | 97.6 | 367.3 | 15.4 |
+| **8** | **109.2** | **411.0** | 15.1 |
+| 9 | 106.5 | 401.0 | 13.1 |
+| 10 | 93.6 | 352.3 | 10.4 |
+
+Findings:
+- **The ternary GEMV is not compute-bound on this CPU.** Each core does ~17.6 weights/cycle (the target was ~12), with
+  linear scaling up to 5 threads, and **8 threads reach the measured DRAM bandwidth (109 GB/s)**. Even this first
+  naive kernel moves 3× the effective bandwidth of stock llama.cpp on Bonsai (37 GB/s).
+- Throughput drops past 8 threads (contention), consistent with P0.3. The runtime should use ~8 threads for decode
+  GEMV, leaving 2 cores for the rest (activation quantization, Hadamard, sampling, MTP draft).
+- Projection for Bonsai 2.5 (≈25.6 G weights per forward pass): at 2 bits, 411 G weights/s → **~16 forward passes/s
+  → ~16 t/s plain, ~30 t/s with MTP**. With PTQ1_0 (1.76 bpw, 12% fewer bytes) the bandwidth ceiling becomes ~19
+  passes/s, if the denser trit decoding stays within the ~5 weights/cycle/core of spare compute.
+- Not yet included: the per-token overheads of a real model (≈450 smaller GEMVs per token, thread sync, activation
+  quantization, the Hadamard transform, attention). These are Phase 2 work.
+
+## Gate G0 — verdict (2026-11-30)
+
+| Criterion | Required | Measured | Result |
+|---|---|---|---|
+| Effective CPU read bandwidth | ≥ 80 GB/s | 105–119 GB/s | **PASS** |
+| Baselines recorded for the 3 candidate models | yes | P0.3 | **PASS** |
+| Ternary GEMV keeps up with bandwidth | (decision input) | 109 GB/s at 8 threads | **PASS**: Bonsai is viable |
+| Sustained performance (thermal) | (decision input) | −6% after 1 min, then flat | OK |
+
+Deferred (not blocking G0):
+- Long-context depth (16k/32k) baselines. On stock llama.cpp, Bonsai prefill runs at 7 t/s, so a 16k run would take
+  ~40 minutes and tells us little. To be measured on our engine in Phase 4.
+- PTQ1_0 on the PrismML fork: their CPU path is the generic one, which is no more informative than Q2_0 stock.
+- Disk reads during the Gemma 4 paging run: needed only if model B stays in contention after Phase 1.
