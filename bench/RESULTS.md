@@ -201,3 +201,63 @@ HumanEval, 8 slots × 32k context. A 10.5 h deadline stops new items before Kagg
 are left for a resumed run. HumanEval is saturated (10/10 for all three in the pilot), so it stays only as a
 sanity check. Not covered yet: GPQA-Diamond (gated dataset), LiveCodeBench, Italian prompts, thinking off, and the
 KL divergence against Q8_0 reference logits.
+
+### P1.3 — Full task evals: results (2026-12-01)
+
+Six Kaggle jobs (two shards per model, ~4–7 h each) plus one Bonsai retry: 24 Bonsai answers had hit the old
+one-hour client timeout (~7 t/s per slot on the T4) and were re-run with a four-hour limit, starting from the saved
+results. Table from [`tools/phase1_report.py`](../tools/phase1_report.py). "Acc @8k/16k" counts an answer as correct
+only if it also finished within that many tokens (see P1.2).
+
+| Model | Task | n | Acc | Acc @8k | Acc @16k | Truncated | Errors | Median tokens | p90 tokens |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| bonsai25-27b-ptq1_0 | mmlu_pro | 140 | 0.800 | 0.679 | 0.736 | 3 | 0 | 1349 | 17552 |
+| bonsai25-27b-ptq1_0 | math500 | 100 | 0.970 | 0.880 | 0.950 | 1 | 0 | 721 | 8532 |
+| bonsai25-27b-ptq1_0 | aime25 | 30 | 0.767 | 0.300 | 0.567 | 7 | 0 | 8925 | 23167 |
+| bonsai25-27b-ptq1_0 | ifeval | 150 | 0.893 | 0.853 | 0.893 | 5 | 0 | 1143 | 4771 |
+| bonsai25-27b-ptq1_0 | humaneval | 82 | 0.951 | 0.902 | 0.951 | 2 | 0 | 766 | 7293 |
+| gemma4-26b-a4b-q3kxl | mmlu_pro | 140 | 0.857 | 0.671 | 0.779 | 0 | 0 | 4511 | 16017 |
+| gemma4-26b-a4b-q3kxl | math500 | 100 | 0.980 | 0.780 | 0.960 | 1 | 0 | 2668 | 11038 |
+| gemma4-26b-a4b-q3kxl | aime25 | 30 | 0.833 | 0.267 | 0.533 | 2 | 0 | 15209 | 22314 |
+| gemma4-26b-a4b-q3kxl | ifeval | 150 | 0.960 | 0.920 | 0.960 | 0 | 0 | 2323 | 7004 |
+| gemma4-26b-a4b-q3kxl | humaneval | 82 | 1.000 | 1.000 | 1.000 | 0 | 0 | 2032 | 4611 |
+| qwen35-9b-q4km | mmlu_pro | 140 | 0.786 | 0.564 | 0.671 | 8 | 0 | 5426 | 18308 |
+| qwen35-9b-q4km | math500 | 100 | 0.900 | 0.600 | 0.760 | 9 | 0 | 6378 | 20172 |
+| qwen35-9b-q4km | aime25 | 30 | 0.433 | 0.033 | 0.167 | 17 | 0 | 17966 | 29911 |
+| qwen35-9b-q4km | ifeval | 150 | 0.873 | 0.787 | 0.873 | 5 | 0 | 4348 | 8149 |
+| qwen35-9b-q4km | humaneval | 82 | 0.939 | 0.927 | 0.939 | 0 | 0 | 748 | 1467 |
+
+Pooled over the 502 items per model:
+
+| Model | Accuracy (≤30k tokens) | @16k | @8k | Median tokens per finished answer | Weights on disk |
+|---|---:|---:|---:|---:|---:|
+| Gemma 4 26B-A4B UD-Q3_K_XL | **0.934** | **0.890** | **0.797** | 2963 | 12.9 GB |
+| Ternary Bonsai 2.5 27B PTQ1_0 | 0.884 | 0.851 | 0.785 | **1028** | **6.0 GB** |
+| Qwen3.5-9B Q4_K_M | 0.839 | 0.763 | 0.665 | 4299 | 5.7 GB |
+
+Findings:
+- **Gemma is the most accurate**, ahead of Bonsai on every task at the full budget: MMLU-Pro +5.7, AIME +6.7,
+  IFEval +6.7, HumanEval +4.9 points; MATH-500 is a tie (0.98 vs 0.97). The gap narrows with the budget and is about
+  one point at 8k.
+- **Bonsai thinks about 3× less** (median 1028 tokens vs 2963). Its accuracy holds up for a 1.76 bpw model; we have
+  not checked the "97% of FP16" claim directly (no FP16 run).
+- **Qwen3.5-9B is out**: lowest accuracy, most verbose (17/30 AIME answers run past 30k tokens).
+- Rough time to a median answer on the Surface, decode only: Bonsai 1028 tokens at ~16 t/s (our kernels, P0.5) ≈ 65 s,
+  ≈ 35 s with MTP; Gemma 2963 tokens at 9.7 t/s (stock, paging) ≈ 5 min, ≈ 1.5–2 min if its active weights stay in RAM
+  and our kernels reach ~25–35 t/s. Prefill favors Gemma by ~7× (3.8B active vs 27B dense parameters per token): a
+  32k-token prompt is minutes on Gemma and tens of minutes on Bonsai, before any prefix cache.
+- Not measured yet: KL divergence against Q8_0 reference logits, Italian prompts, thinking off, and a REAP-pruned or
+  smaller Gemma mix.
+
+## Gate G1 — proposal (2026-12-01, pending sign-off)
+
+Criteria from the plan: A (Bonsai) wins if its quality holds up and prefill with a prefix cache is acceptable for real
+use; B (Gemma) wins if the quality gap is small and speed on long prompts is needed; C only if both fail.
+
+- C (Qwen3.5-9B) is out: worse than both on quality and on tokens per answer.
+- B is more accurate than A rather than slightly worse, and much faster on long prompts. A wins on memory (6 GB,
+  fully resident with room for a 32k KV cache) and on decode time per answer, thanks to its shorter reasoning.
+- **Proposed: B, Gemma 4 26B-A4B**, because the project's first requirement is a smart model with a usable 32k
+  context. Its main risk is memory: 12.9 GB of weights on a 16 GB machine means expert paging. The next steps are a
+  REAP-pruned / lighter mix evaluated on Kaggle the same way, and a decode and disk-read measurement on the Surface under
+  real free-RAM conditions. If those fail, A is the fallback, and its ternary kernel is already validated (G0).
