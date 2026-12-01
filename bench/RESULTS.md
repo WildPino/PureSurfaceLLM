@@ -249,7 +249,7 @@ Findings:
 - Not measured yet: KL divergence against Q8_0 reference logits, Italian prompts, thinking off, and a REAP-pruned or
   smaller Gemma mix.
 
-## Gate G1 — proposal (2026-12-01, pending sign-off)
+## Gate G1 — verdict (2026-12-01)
 
 Criteria from the plan: A (Bonsai) wins if its quality holds up and prefill with a prefix cache is acceptable for real
 use; B (Gemma) wins if the quality gap is small and speed on long prompts is needed; C only if both fail.
@@ -261,3 +261,6 @@ use; B (Gemma) wins if the quality gap is small and speed on long prompts is nee
   context. Its main risk is memory: 12.9 GB of weights on a 16 GB machine means expert paging. The next steps are a
   REAP-pruned / lighter mix evaluated on Kaggle the same way, and a decode and disk-read measurement on the Surface under
   real free-RAM conditions. If those fail, A is the fallback, and its ternary kernel is already validated (G0).
+
+**Signed off (2026-12-01): B, Gemma 4 26B-A4B.** Still open before Phase 2: pick the final mix (REAP-pruned or lighter
+quantization, same evals) and confirm decode speed under real free-RAM conditions on the Surface.

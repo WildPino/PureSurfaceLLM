@@ -42,6 +42,9 @@ Goal: pick **model + quantization** from data, not from online leaderboards.
 prefill with a prefix cache is acceptable for real use. B wins if the quality gap is small and speed on long prompts is
 needed. C only if both A and B fail.
 
+**Decided 2026-12-01: B, Gemma 4 26B-A4B** (task evals in [bench/RESULTS.md](../bench/RESULTS.md), P1.1–P1.3). Still in
+Phase 1: the REAP / lighter-mix evals and the on-device paging check, which pick the final mix.
+
 ## Phase 2 — Runtime v0: correct CPU decode (days 5–11)
 
 - [ ] GGUF → `.psw` converter: layout reordered for the chosen kernels, chunks ≤128 MB, mmap.
