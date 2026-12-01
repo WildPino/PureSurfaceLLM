@@ -3,7 +3,7 @@
 A **smart** local LLM with 32k context and a runtime written and tuned for **one** machine only: Surface Pro 11,
 Snapdragon X Plus X1P-64-100, 16 GB unified LPDDR5x. Portability is an explicit non-goal.
 
-## Status: Phase 1 done (gate G1: Gemma 4 26B-A4B, signed off 2026-12-01; target mix UD-Q2_K_XL, P1.5) — next: on-device check of the mix, then Phase 2
+## Status: Phase 1 done (gate G1: Gemma 4 26B-A4B, signed off 2026-12-01; target mix UD-Q2_K_XL, P1.5) — next: Phase 2 (GGUF → .psw converter and CPU engine)
 
 | Document | Contents |
 |---|---|

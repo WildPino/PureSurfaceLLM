@@ -64,6 +64,8 @@ Consequences:
    attention, dense MLP and LM head, all kept at Q8_0 by this mix. Requantizing them to a ~4.5 bpw format would bring
    the per-token read to ~2.0 GB (ceiling ~52 t/s). Measure the quality cost first (KL against a Q8_0 reference plus the
    task evals); attention is usually the most sensitive part.
+   **Update (P1.5/P1.6):** the chosen target mix UD-Q2_K_XL already does this (attention and LM head at Q5_K/Q6_K,
+   dense MLP at Q5_K/Q8_0): 2.35 GB per token, ceiling 44.8 t/s, with no measurable quality loss on the task evals.
 2. **The experts decide residency.** They are 80% of the file but 20% of the traffic. P1.4 showed that with only
    3.9 GB available, ~99% of the per-token accesses still hit RAM. REAP (fewer experts) or lower-bit experts shrink
    the paged set without changing speed much.
@@ -82,7 +84,8 @@ Consequences:
   a separate mmapped region that Windows may page.
 - **Expert prefetch**: the router is computed before the dense MLP (both read `x1`). As soon as the top-8 are known,
   `PrefetchVirtualMemory` is issued for those 8 experts and the dense MLP runs while they come in from the SSD.
-- **Kernels (CPU, NEON, Phase 2–3)**: GEMV for Q8_0, IQ3_XXS, IQ4_NL / IQ4_XS (codebooks through `TBL`), with on-the-fly
+- **Kernels (CPU, NEON, Phase 2–3)**: GEMV for the types of the target mix (UD-Q2_K_XL: IQ2_XS, IQ3_XXS, IQ4_NL
+  through codebook lookups with `TBL`; Q5_K, Q6_K, Q8_0), with on-the-fly
   int8 activations and `SDOT`. Fused RMSNorm + quantize-activation, fused gate/up + GELU, expert down + weighted
   accumulate. A persistent pool of ~8 threads, split across output rows (P0.3/P0.5: 8 threads saturate the bus).
 - **Attention**: decode attention over at most 1024 positions on 25 layers and up to 32k on 5 layers with 2 KV heads.
@@ -95,6 +98,7 @@ Consequences:
 ## Open choices that depend on Phase 1 data
 
 - ~~Expert set~~ decided in P1.5: all 128 experts at UD-Q2_K_XL (REAP 103 or 90 experts loses 13–22 points pooled).
-- Precision of the always-read tensors (Q8_0 vs ~4.5 bpw). This needs a KL run against Q8_0 reference logits, plus
-  task evals on a custom mix built with `llama-quantize --tensor-type`.
+- ~~Precision of the always-read tensors~~ decided in P1.6: Q5_K/Q6_K as shipped in UD-Q2_K_XL. Going lower is
+  possible later, measured by KL against Q8_0 reference logits.
+- Kernel set for UD-Q2_K_XL: IQ2_XS (expert gate/up), IQ4_NL (expert down), IQ3_XXS (a few experts), Q5_K, Q6_K, Q8_0.
 - KV precision (f16 vs q8_0): only if memory demands it.

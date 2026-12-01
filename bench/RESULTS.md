@@ -315,3 +315,36 @@ Findings:
 
 **Decision: UD-Q2_K_XL is the Phase 2 target mix**, with UD-Q3_K_XL kept as the quality reference. Its per-token
 byte budget and its decode speed under memory pressure on the Surface are measured next (P1.6).
+
+### P1.6 — UD-Q2_K_XL on the Surface: byte budget and decode (2026-12-01)
+
+Byte budget from [`tools/gguf_budget.py`](../tools/gguf_budget.py), 105 GB/s:
+
+| Group | UD-Q3_K_XL resident / per token | UD-Q2_K_XL resident / per token | UD-Q2_K_XL types |
+|---|---:|---:|---|
+| Experts | 10.31 / 0.64 GB | 8.73 / 0.55 GB | IQ2_XS gate/up, IQ4_NL down (a few IQ3_XXS) |
+| Attention | 1.18 / 1.18 GB | 0.81 / 0.81 GB | Q5_K, Q6_K |
+| Embedding = LM head | 0.78 / 0.78 GB | 0.51 / 0.51 GB | Q5_K |
+| Dense MLP | 0.57 / 0.57 GB | 0.44 / 0.44 GB | Q5_K, Q8_0 |
+| Router, norms, scales | 0.05 / 0.05 GB | 0.05 / 0.05 GB | F32 |
+| **Total** | **12.89 / 3.22 GB** | **10.53 / 2.35 GB** | |
+| Decode ceiling | 32.6 t/s | **44.8 t/s** | |
+
+UD-Q2_K_XL already stores the always-read tensors at Q5_K/Q6_K instead of Q8_0. That is the requantization proposed in
+[docs/05-runtime.md](../docs/05-runtime.md), and P1.5 shows it costs no measurable quality.
+
+Decode, stock llama.cpp `779b413`, CPU (`-dev none`), 6 threads, tg128 × 5, mmap, run back to back with the usual
+desktop apps open (4.4–7.9 GB available before the runs, down to ~0.1 GB during them). Raw files:
+`bench/raw/gemma-q{2,3}kxl-paging-r5.*`.
+
+| Mix | Runs (t/s) | Mean ± sd | Effective bandwidth |
+|---|---|---:|---:|
+| UD-Q3_K_XL | 6.1, 10.5, 9.4, 9.0, 9.5 | 8.9 ± 1.7 | ~29 GB/s |
+| UD-Q2_K_XL | 8.3, 14.8, 15.2, 13.0, 12.6 | **12.8 ± 2.7** | ~30 GB/s |
+
+Findings:
+- **UD-Q2_K_XL decodes ~1.4× faster**, as the byte budget predicts (3.22 / 2.35 = 1.37). The first run of each is the
+  cold one (weights paged in).
+- **Stock llama.cpp reaches only ~30 GB/s of the ~105 GB/s the CPU can read** (P0.1). That gap, not the model, is
+  what the Phase 2–3 kernels have to close. At 70–80% of the bandwidth UD-Q2_K_XL would decode at ~30–35 t/s before
+  MTP.
