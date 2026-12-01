@@ -11,6 +11,7 @@ Snapdragon X Plus X1P-64-100, 16 GB unified LPDDR5x. Portability is an explicit 
 | [docs/02-models.md](docs/02-models.md) | candidates, memory/speed math, ternary research, choice |
 | [docs/03-kernels.md](docs/03-kernels.md) | runtime architecture, kernels, CPU/GPU/NPU |
 | [docs/04-plan.md](docs/04-plan.md) | phases, validation gates, Kaggle budget, risks |
+| [docs/05-runtime.md](docs/05-runtime.md) | Gemma 4 26B-A4B forward pass, per-token byte budget, engine plan |
 
 ## In short
 

@@ -278,7 +278,8 @@ apps in use left only **3.9 GB available**. Sampled once per second with [`tools
 
 Findings:
 - **Expert paging degrades gracefully.** With a third of the weights fitting in free RAM, decode loses only ~10% vs
-  P0.3, with more variance. At 8.7 t/s and ~400 MB/s, about 45 MB per token comes from the SSD, against ~1.7 GB of
-  weights touched per token: ~97% of the accesses hit RAM, because the routers keep choosing the same hot experts.
+  P0.3, with more variance. At 8.7 t/s and ~400 MB/s, about 45 MB per token comes from the SSD, against 3.2 GB of
+  weights read per token (2.6 GB of them always-read tensors, see [docs/05-runtime.md](../docs/05-runtime.md)): ~99% of
+  the accesses hit RAM, and the paged part is the cold experts.
 - Windows trims other processes hard to make room (available RAM fell to a few MB at times). That is acceptable for
   a foreground assistant, but a ~10 GB mix (P1.5) leaves more room for the rest of the system and the KV cache.
