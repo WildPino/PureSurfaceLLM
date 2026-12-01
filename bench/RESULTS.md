@@ -283,3 +283,35 @@ Findings:
   the accesses hit RAM, and the paged part is the cold experts.
 - Windows trims other processes hard to make room (available RAM fell to a few MB at times). That is acceptable for
   a foreground assistant, but a ~10 GB mix (P1.5) leaves more room for the rest of the system and the KV cache.
+
+### P1.5 — Lighter Gemma 4 mixes: task evals (2026-12-01)
+
+Same setup as P1.2/P1.3 (502 items, thinking on, budgets near 32k, Kaggle 2×T4, llama.cpp server, 8 slots), jobs
+`jobs/phase1-mix-*`. Reference: UD-Q3_K_XL from P1.3.
+
+| Model | File | MMLU-Pro (140) | MATH-500 (100) | AIME 25 (30) | IFEval (150) | HumanEval (82) | Pooled | @16k | @8k |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 26B-A4B UD-Q3_K_XL (P1.3) | 12.89 GB | 0.857 | 0.980 | 0.833 | 0.960 | 1.000 | **0.934** | 0.890 | 0.797 |
+| 26B-A4B UD-Q2_K_XL (unsloth) | 10.55 GB | 0.829 | 0.970 | 0.833 | 0.947 | 1.000 | **0.920** | 0.886 | 0.769 |
+| REAP-21B (20% experts pruned) Q3_K_M | 10.98 GB | 0.750 | 0.930 | 0.533 | 0.767 | 0.927 | 0.807 | 0.781 | 0.701 |
+| REAP-19B (30% experts pruned) i1-IQ4_XS | 10.23 GB | 0.664 | 0.750 | 0.600 | 0.653 | 0.927 | 0.717 | 0.661 | 0.590 |
+
+Paired against UD-Q3_K_XL on the same 502 items (items only one of the two gets right, exact sign test):
+
+| Variant | Only Q3_K_XL right | Only variant right | p |
+|---|---:|---:|---:|
+| UD-Q2_K_XL | 13 | 6 | 0.17 |
+| REAP-21B Q3_K_M | 68 | 4 | < 0.001 |
+| REAP-19B i1-IQ4_XS | 118 | 9 | < 0.001 |
+
+Findings:
+- **UD-Q2_K_XL is statistically indistinguishable from UD-Q3_K_XL** on this set (−1.4 points pooled, p = 0.17; the
+  same at a 16k budget) and is 2.3 GB smaller. Its token lengths are the same (median 2523 vs 2668 on MATH-500).
+- **REAP is ruled out.** Pruning 20–30% of the experts costs 13–22 points pooled and 23–30 points on AIME, far more
+  than lowering the bit width of all 128 experts, for a similar file size.
+- The REAP models also break the output format. REAP-19B often answers with the bare word `thought` and no reasoning
+  (18 of the wrong MATH-500 answers), and loops to the budget on 129 of 502 items. REAP-21B made the server fail with
+  HTTP 500 on 8 items (counted as wrong; even counted right it would stay far behind).
+
+**Decision: UD-Q2_K_XL is the Phase 2 target mix**, with UD-Q3_K_XL kept as the quality reference. Its per-token
+byte budget and its decode speed under memory pressure on the Surface are measured next (P1.6).

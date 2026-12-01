@@ -65,7 +65,7 @@ Consequences:
    the per-token read to ~2.0 GB (ceiling ~52 t/s). Measure the quality cost first (KL against a Q8_0 reference plus the
    task evals); attention is usually the most sensitive part.
 2. **The experts decide residency.** They are 80% of the file but 20% of the traffic. P1.4 showed that with only
-   3.9 GB available, ~97% of the per-token accesses still hit RAM. REAP (fewer experts) or lower-bit experts shrink
+   3.9 GB available, ~99% of the per-token accesses still hit RAM. REAP (fewer experts) or lower-bit experts shrink
    the paged set without changing speed much.
 3. **The LM head is the single largest read** (0.78 GB for 262k × 2816). Candidates: a 4-bit head, or a two-stage
    head that scores a shortlist first and computes exact logits only for it. Both must keep sampling exact enough
@@ -94,7 +94,7 @@ Consequences:
 
 ## Open choices that depend on Phase 1 data
 
-- Expert set: full 128 (UD-Q2_K_XL / UD-Q3_K_XL) vs REAP 103 or 90. Evals P1.5 are running.
+- ~~Expert set~~ decided in P1.5: all 128 experts at UD-Q2_K_XL (REAP 103 or 90 experts loses 13–22 points pooled).
 - Precision of the always-read tensors (Q8_0 vs ~4.5 bpw). This needs a KL run against Q8_0 reference logits, plus
   task evals on a custom mix built with `llama-quantize --tensor-type`.
 - KV precision (f16 vs q8_0): only if memory demands it.
