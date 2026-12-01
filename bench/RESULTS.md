@@ -156,3 +156,48 @@ Deferred (not blocking G0):
   ~40 minutes and tells us little. To be measured on our engine in Phase 4.
 - PTQ1_0 on the PrismML fork: their CPU path is the generic one, which is no more informative than Q2_0 stock.
 - Disk reads during the Gemma 4 paging run: needed only if model B stays in contention after Phase 1.
+
+## Phase 1
+
+### P1.1 — Pilot task evals on Kaggle 2×T4 (2026-11-30)
+
+Harness: [`eval/harness.py`](../eval/harness.py) through llama-server (stock llama.cpp, CUDA sm_75, 8 slots × 16k
+context), launched with [`tools/kaggle_job.py`](../tools/kaggle_job.py) and [`kaggle/phase1_eval.py`](../kaggle/phase1_eval.py),
+one account per model. Thinking on, recommended sampling per model (`min_p 0`), only the final answer is scored.
+Small samples (57 items per model): this run checks the pipeline and sizes the full run, it does not rank models.
+Raw outputs in `bench/kaggle/` (not versioned).
+
+| Model (file) | MMLU-Pro (14) | MATH-500 (10) | AIME 25 (3) | HumanEval (10) | IFEval (20) | Truncated | Median tokens per finished answer |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Qwen3.5-9B Q4_K_M | 0.64 | 0.60 | 0.67 | 1.00 | 0.55 | 15 / 57 | 3909 |
+| Ternary Bonsai 2.5 27B Q2_0 | 0.71 | **1.00** | 0.67 | 1.00 | **0.85** | 6 / 57 | **901** |
+| Gemma 4 26B-A4B UD-Q3_K_XL | **0.86** | **1.00** | 0.67 | 1.00 | 0.70 | 6 / 57 | 1912 |
+
+Budgets: 12288 tokens (MMLU-Pro, MATH-500), 16384 (AIME), 8192 (HumanEval), 6144 (IFEval). MATH-500 was re-scored
+offline with [`tools/rescore_math.py`](../tools/rescore_math.py) after the scoring fix below.
+
+Findings:
+- **Scoring bug, fixed.** MATH-500 first came out at 0.0 for every model: `math_verify` guards its parser with a
+  SIGALRM timeout, which raises outside the main thread, and the harness scores from worker threads. The timeout is
+  now off (inputs are short) and a threaded test case covers it.
+- **Almost every wrong answer is a truncation.** Of the answers that finished, Bonsai got 49/51 right,
+  Gemma 48/51 and Qwen 38/42. With thinking on, a fixed budget measures verbosity as much as skill. The full run
+  therefore uses budgets near the 32k device context and records the length of every answer, so accuracy at any
+  smaller budget can be computed afterwards.
+- **Token efficiency decides the on-device experience.** At the decode speeds from Phase 0 (Bonsai ~16 t/s projected,
+  ~30 with MTP; Gemma ~10 t/s stock), a median answer costs ~30–60 s on Bonsai and ~3 min on Gemma; Qwen is the most
+  verbose of the three despite being the smallest.
+- **Bonsai Q2_0 on stock llama.cpp CUDA is slow** (5.5 t/s per slot, ~50 t/s prefill vs ~14 and >1000 for the other
+  two), so these matmuls do not take a fast path on the T4. The full run uses the PTQ1_0 file (the format we target on
+  the device) on PrismML's fork (`prism` branch), which has CUDA kernels for it.
+- Building llama.cpp takes ~37 minutes per job. The full run reuses each account's pilot build (kernel output mounted
+  as input); only the Bonsai fork is built again.
+
+### P1.2 — Full task evals: setup (2026-12-01)
+
+Per model, two shards on the same account: (a) MMLU-Pro 140 (10 per category), IFEval 150, HumanEval 82;
+(b) MATH-500 100, AIME 25 (all 30). Budgets: 30720 tokens for MMLU-Pro, MATH-500 and AIME, 16384 for IFEval and
+HumanEval, 8 slots × 32k context. A 10.5 h deadline stops new items before Kaggle's 12 h limit; items not started
+are left for a resumed run. HumanEval is saturated (10/10 for all three in the pilot), so it stays only as a
+sanity check. Not covered yet: GPQA-Diamond (gated dataset), LiveCodeBench, Italian prompts, thinking off, and the
+KL divergence against Q8_0 reference logits.

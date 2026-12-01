@@ -1,8 +1,9 @@
 """Offline checks for the answer parsers (no server, no datasets needed).
 
-Run: python -I eval/test_harness.py
+Run: python eval/test_harness.py
 """
 
+import concurrent.futures as cf
 import os
 import sys
 
@@ -34,5 +35,15 @@ cases += [
     ("code fail", h.score_code("```python\ndef add(a, b):\n    return a - b\n```", gold)[0], False),
     ("code body only", h.score_code("```python\n    return a + b\n```", gold)[0], True),
 ]
+cases += [
+    ("math frac", h.score_math(r"so \boxed{\frac14}", r"\frac{1}{4}")[0], True),
+    ("math slash", h.score_math(r"\boxed{1/4}", r"\frac{1}{4}")[0], True),
+    ("math pi", h.score_math(r"\boxed{8\pi}", r"8\pi")[0], True),
+    ("math text", h.score_math(r"\boxed{\text{Navin}}", r"\text{Navin}")[0], True),
+    ("math wrong", h.score_math(r"\boxed{12}", "11")[0], False),
+]
+# The harness scores from worker threads; math_verify's SIGALRM timeout used to fail there.
+with cf.ThreadPoolExecutor(2) as ex:
+    cases.append(("math in thread", ex.submit(h.score_math, r"\boxed{5r^5}", "5r^5").result()[0], True))
 ok = all(check(*c) for c in cases)
 sys.exit(0 if ok else 1)

@@ -1,0 +1,26 @@
+{
+  "slug": "psl-phase1-full-gemma-b",
+  "account": "acct3",
+  "script": "phase1_eval.py",
+  "kernel_sources": [
+    "psl-phase1-pilot-gemma"
+  ],
+  "config": {
+    "repo": "https://github.com/WildPino/PureSurfaceLLM",
+    "slots": 8,
+    "ctx_per_slot": 32768,
+    "deadline_hours": 10.5,
+    "tasks": {
+      "math500": 100,
+      "aime25": 30
+    },
+    "models": [
+      {
+        "tag": "gemma4-26b-a4b-q3kxl",
+        "family": "gemma",
+        "repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
+        "file": "gemma-4-26B-A4B-it-UD-Q3_K_XL.gguf"
+      }
+    ]
+  }
+}

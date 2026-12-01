@@ -71,7 +71,9 @@ def push(job):
         "id": job["id"], "title": job["slug"], "code_file": code, "language": "python",
         "kernel_type": "script", "is_private": "true", "enable_gpu": "true", "enable_tpu": "false",
         "enable_internet": "true", "machine_shape": "NvidiaTeslaT4",
-        "dataset_sources": job.get("datasets", []), "kernel_sources": [], "competition_sources": [],
+        "dataset_sources": job.get("datasets", []), "competition_sources": [],
+        # Earlier kernels of the same account (e.g. one whose output holds a llama-bin build), by slug.
+        "kernel_sources": [k if "/" in k else f"{username()}/{k}" for k in job.get("kernel_sources", [])],
     }
     with open(os.path.join(d, "kernel-metadata.json"), "w") as f:
         json.dump(meta, f, indent=2)

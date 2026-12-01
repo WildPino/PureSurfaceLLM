@@ -1,0 +1,26 @@
+{
+  "slug": "psl-phase1-full-bonsai-a",
+  "account": "acct2",
+  "script": "phase1_eval.py",
+  "config": {
+    "repo": "https://github.com/WildPino/PureSurfaceLLM",
+    "slots": 8,
+    "ctx_per_slot": 32768,
+    "deadline_hours": 10.5,
+    "tasks": {
+      "mmlu_pro": 140,
+      "ifeval": 150,
+      "humaneval": 82
+    },
+    "models": [
+      {
+        "tag": "bonsai25-27b-ptq1_0",
+        "family": "qwen",
+        "repo": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+        "file": "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf"
+      }
+    ],
+    "llama_repo": "https://github.com/PrismML-Eng/llama.cpp",
+    "llama_branch": "prism"
+  }
+}

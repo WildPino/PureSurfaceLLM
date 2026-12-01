@@ -1,0 +1,26 @@
+{
+  "slug": "psl-phase1-full-qwen-b",
+  "account": "acct1",
+  "script": "phase1_eval.py",
+  "kernel_sources": [
+    "psl-phase1-pilot-qwen"
+  ],
+  "config": {
+    "repo": "https://github.com/WildPino/PureSurfaceLLM",
+    "slots": 8,
+    "ctx_per_slot": 32768,
+    "deadline_hours": 10.5,
+    "tasks": {
+      "math500": 100,
+      "aime25": 30
+    },
+    "models": [
+      {
+        "tag": "qwen35-9b-q4km",
+        "family": "qwen",
+        "repo": "unsloth/Qwen3.5-9B-GGUF",
+        "file": "Qwen3.5-9B-Q4_K_M.gguf"
+      }
+    ]
+  }
+}

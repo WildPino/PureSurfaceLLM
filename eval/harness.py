@@ -63,7 +63,7 @@ def chat(server, family, user, max_tokens, seed):
         reasoning, content = content.split("</think>", 1)
     usage = resp.get("usage", {})
     timings = resp.get("timings", {})
-    return dict(content=content.strip(), reasoning_chars=len(reasoning),
+    return dict(content=content.strip(), reasoning_chars=len(reasoning), reasoning_tail=reasoning[-1500:],
                 finish=ch.get("finish_reason"), completion_tokens=usage.get("completion_tokens"),
                 prompt_tokens=usage.get("prompt_tokens"), seconds=dt,
                 decode_tps=timings.get("predicted_per_second"))
@@ -111,11 +111,13 @@ def load_math500(n):
 
 
 def score_math(content, gold):
+    # math_verify's default timeout uses SIGALRM, which raises outside the main thread; the
+    # harness scores from worker threads, so disable it (inputs are short, no runaway parses).
     from math_verify import parse, verify
     try:
-        g = parse("$" + gold + "$")
-        p = parse(content)
-        return bool(verify(g, p)), (str(p[-1]) if p else None)
+        g = parse("$" + gold + "$", parsing_timeout=None)
+        p = parse(content, parsing_timeout=None)
+        return bool(verify(g, p, timeout_seconds=None)), (str(p[-1]) if p else None)
     except Exception as e:  # noqa: BLE001
         return False, f"parse-error: {e}"
 
@@ -198,17 +200,21 @@ def score_ifeval(content, gold):
     return bool(r["prompt_level_strict_acc"]), r
 
 
+# Budgets sit just under the 32k context the device targets: accuracy at any smaller budget B is then
+# recovered offline as "correct and completion_tokens <= B" (the sampled sequence up to B is the same).
 TASKS = {
-    "mmlu_pro": (load_mmlu_pro, score_mc, 12288),
-    "math500": (load_math500, score_math, 12288),
-    "aime25": (load_aime25, score_int, 16384),
-    "humaneval": (load_humaneval, score_code, 8192),
-    "ifeval": (load_ifeval, score_ifeval, 6144),
+    "mmlu_pro": (load_mmlu_pro, score_mc, 30720),
+    "math500": (load_math500, score_math, 30720),
+    "aime25": (load_aime25, score_int, 30720),
+    "humaneval": (load_humaneval, score_code, 16384),
+    "ifeval": (load_ifeval, score_ifeval, 16384),
 }
 
 
 # ---------------------------------------------------------------- runner
-def run_task(server, family, tag, task, n, workers, out_dir, max_tokens_override=None):
+def run_task(server, family, tag, task, n, workers, out_dir, max_tokens_override=None, deadline=None):
+    """Run one task with resume. Items not started before `deadline` (epoch seconds) are skipped and
+    left out of the jsonl, so a later run with the same out_dir picks them up."""
     loader, scorer, max_tokens = TASKS[task]
     if max_tokens_override:
         max_tokens = max_tokens_override
@@ -223,32 +229,38 @@ def run_task(server, family, tag, task, n, workers, out_dir, max_tokens_override
     print(f"[{tag}] {task}: {len(items)} items, {len(done)} cached, max_tokens={max_tokens}", flush=True)
 
     def one(it):
+        if deadline and time.time() > deadline:
+            return None
         try:
             r = chat(server, family, it["prompt"], max_tokens, SEED)
             ok, detail = scorer(r["content"], it["gold"])
         except Exception as e:  # noqa: BLE001
             r, ok, detail = dict(content="", finish="error", completion_tokens=0, seconds=0), False, repr(e)
         return dict(id=it["id"], task=task, model=tag, correct=ok, detail=str(detail)[:500], meta=it["meta"],
+                    gold=it["gold"] if isinstance(it["gold"], str) else None,
                     finish=r.get("finish"), completion_tokens=r.get("completion_tokens"),
                     prompt_tokens=r.get("prompt_tokens"), seconds=r.get("seconds"),
                     reasoning_chars=r.get("reasoning_chars"), decode_tps=r.get("decode_tps"),
-                    content=r.get("content", "")[-4000:])
+                    content=r.get("content", "")[-4000:], reasoning_tail=r.get("reasoning_tail", ""))
 
     t0 = time.time()
     with open(out_path, "a", encoding="utf-8") as f, cf.ThreadPoolExecutor(workers) as ex:
         for i, res in enumerate(ex.map(one, todo)):
+            if res is None:
+                continue
             f.write(json.dumps(res, ensure_ascii=False) + "\n")
             f.flush()
             done[res["id"]] = res
             if (i + 1) % 10 == 0:
                 print(f"  {i + 1}/{len(todo)}  {time.time() - t0:.0f}s", flush=True)
-    rows = [done[it["id"]] for it in items]
+    rows = [done[it["id"]] for it in items if it["id"] in done]
+    pending = len(items) - len(rows)
     acc = sum(r["correct"] for r in rows) / max(1, len(rows))
     toks = sum((r["completion_tokens"] or 0) for r in rows)
     trunc = sum(r["finish"] == "length" for r in rows)
     errs = sum(r["finish"] == "error" for r in rows)
     wall = time.time() - t0
-    summary = dict(model=tag, task=task, n=len(rows), accuracy=round(acc, 4), completion_tokens=toks,
+    summary = dict(model=tag, task=task, n=len(rows), pending=pending, accuracy=round(acc, 4), completion_tokens=toks,
                    truncated=trunc, errors=errs, wall_seconds=round(wall),
                    agg_tokens_per_s=round(toks / wall, 1) if todo and wall > 0 else None)
     print("  " + json.dumps(summary), flush=True)
