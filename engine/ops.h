@@ -1,0 +1,26 @@
+// Small vector operations and the matrix-vector dispatcher.
+#pragma once
+#include <stdint.h>
+
+#include "gemma4.h"
+
+typedef struct {
+    const weight *w;
+    const float *x;  // [w->ncols]
+    float *y;        // [w->nrows]
+} mv_item;
+
+// y = W x for every item, all rows of all items split across the thread pool in one dispatch.
+void matvec_multi(const mv_item *items, int n);
+// Selects the row kernels: 0 = reference (dequantize + float dot), 1 = NEON with int8 activations.
+void matvec_set_mode(int mode);
+
+float vec_dot_f32(const float *a, const float *b, int n);
+void vec_mad_f32(float *y, const float *x, float s, int n);  // y += s * x
+void vec_scale(float *x, float s, int n);
+void vec_add(float *y, const float *a, const float *b, int n);
+void rmsnorm(float *out, const float *in, const float *w, int n, float eps);  // w may be NULL
+void softmax(float *x, int n);
+void geglu(float *out, const float *gate, const float *up, int n);  // gelu_tanh(gate) * up
+// NEOX-style RoPE over n_head heads of head_dim, rotating all head_dim dims; freq_factors may be NULL.
+void rope_neox(float *x, int n_head, int head_dim, int pos, float base, const float *freq_factors);
