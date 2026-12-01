@@ -264,3 +264,21 @@ use; B (Gemma) wins if the quality gap is small and speed on long prompts is nee
 
 **Signed off (2026-12-01): B, Gemma 4 26B-A4B.** Still open before Phase 2: pick the final mix (REAP-pruned or lighter
 quantization, same evals) and confirm decode speed under real free-RAM conditions on the Surface.
+
+### P1.4 — Gemma 4 26B-A4B decode under memory pressure on the Surface (2026-12-01)
+
+Stock llama.cpp `779b413`, CPU (`-dev none`), 6 threads, tg128 × 2, UD-Q3_K_XL (12.0 GiB) with mmap, while the desktop
+apps in use left only **3.9 GB available**. Sampled once per second with [`tools/run-with-io.ps1`](../tools/run-with-io.ps1)
+(WMI perf counters; raw CSV in `bench/raw/`).
+
+| Condition | Available RAM before → during decode | Disk reads during decode | tg (t/s) |
+|---|---|---|---:|
+| P0.3: 8.5 GB available | — | not measured | 9.7 |
+| Now: 3.9 GB available | 3.9 GB → 0.1–0.6 GB | ~200–600 MB/s sustained (16 GB in 57 s, load included) | **8.7 ± 2.1** |
+
+Findings:
+- **Expert paging degrades gracefully.** With a third of the weights fitting in free RAM, decode loses only ~10% vs
+  P0.3, with more variance. At 8.7 t/s and ~400 MB/s, about 45 MB per token comes from the SSD, against ~1.7 GB of
+  weights touched per token: ~97% of the accesses hit RAM, because the routers keep choosing the same hot experts.
+- Windows trims other processes hard to make room (available RAM fell to a few MB at times). That is acceptable for
+  a foreground assistant, but a ~10 GB mix (P1.5) leaves more room for the rest of the system and the KV cache.

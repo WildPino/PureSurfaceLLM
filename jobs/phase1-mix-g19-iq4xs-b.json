@@ -1,0 +1,26 @@
+{
+  "slug": "psl-phase1-mix-g19-iq4xs-b",
+  "account": "acct3",
+  "script": "phase1_eval.py",
+  "kernel_sources": [
+    "psl-phase1-pilot-gemma"
+  ],
+  "config": {
+    "repo": "https://github.com/WildPino/PureSurfaceLLM",
+    "slots": 8,
+    "ctx_per_slot": 32768,
+    "deadline_hours": 10.5,
+    "tasks": {
+      "math500": 100,
+      "aime25": 30
+    },
+    "models": [
+      {
+        "tag": "gemma4-19b-reap30-iq4xs",
+        "family": "gemma",
+        "repo": "mradermacher/gemma-4-19b-a4b-it-REAP-i1-GGUF",
+        "file": "gemma-4-19b-a4b-it-REAP.i1-IQ4_XS.gguf"
+      }
+    ]
+  }
+}
