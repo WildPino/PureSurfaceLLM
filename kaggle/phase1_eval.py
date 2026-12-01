@@ -54,6 +54,10 @@ for cand in glob.glob("/kaggle/input/**/llama-bin/llama-server", recursive=True)
     shutil.copytree(os.path.dirname(cand), "/tmp/llama-bin", dirs_exist_ok=True)
     sh("chmod +x /tmp/llama-bin/*")
     os.environ["LD_LIBRARY_PATH"] = "/tmp/llama-bin:" + os.environ.get("LD_LIBRARY_PATH", "")
+    # Older outputs hold only the unversioned libX.so files: recreate the soname links the loader asks for.
+    sh("cd /tmp/llama-bin && for i in 1 2 3; do ldd llama-server *.so | grep -o 'lib[^ ]*[.]so[.][0-9.]* => not found' "
+       "| cut -d' ' -f1 | sort -u | while read n; do ln -sf \"${n%%.so.*}.so\" \"$n\"; done; done; "
+       "ldd llama-server | grep 'not found' || echo 'all libraries resolved'")
     server_bin = "/tmp/llama-bin/llama-server"
     log_event(stage="llama.cpp", source="prebuilt", path=cand)
     break
@@ -98,7 +102,7 @@ if not server_bin:
     server_bin = "/tmp/llama.cpp/build/bin/llama-server"
     os.makedirs(os.path.join(WORK, "llama-bin"), exist_ok=True)
     for f in glob.glob("/tmp/llama.cpp/build/bin/*"):
-        if os.path.basename(f) in ("llama-server", "llama-bench") or f.endswith(".so"):
+        if os.path.basename(f) in ("llama-server", "llama-bench") or ".so" in os.path.basename(f):
             shutil.copy(f, os.path.join(WORK, "llama-bin"))
     log_event(stage="llama.cpp", source="built", seconds=round(time.time() - t0))
 
