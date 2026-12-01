@@ -106,6 +106,16 @@ if not server_bin:
             shutil.copy(f, os.path.join(WORK, "llama-bin"))
     log_event(stage="llama.cpp", source="built", seconds=round(time.time() - t0))
 
+# ---------------------------------------------------------------- resume
+# Per-task results of earlier kernels mounted via "kernel_sources": the harness skips what they already
+# answered and retries what failed.
+if CONFIG.get("resume"):
+    for f in glob.glob("/kaggle/input/**/results/*__*.jsonl", recursive=True):
+        dst = os.path.join(RESULTS, os.path.basename(f))
+        if not os.path.exists(dst):
+            shutil.copy(f, dst)
+            log_event(stage="resume", file=f)
+
 # ---------------------------------------------------------------- harness
 sh(f"git clone -q --depth 1 {CONFIG['repo']} /tmp/psl")
 sys.path.insert(0, "/tmp/psl/eval")

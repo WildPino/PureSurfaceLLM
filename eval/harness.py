@@ -51,7 +51,8 @@ def chat(server, family, user, max_tokens, seed):
     req = urllib.request.Request(server + "/v1/chat/completions", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
     t0 = time.time()
-    with urllib.request.urlopen(req, timeout=3600) as r:
+    # Long enough for a full 30k-token answer at a few t/s per slot (slow backends, e.g. Bonsai on a T4).
+    with urllib.request.urlopen(req, timeout=4 * 3600) as r:
         resp = json.loads(r.read())
     dt = time.time() - t0
     ch = resp["choices"][0]
@@ -221,10 +222,14 @@ def run_task(server, family, tag, task, n, workers, out_dir, max_tokens_override
     items = loader(n)
     out_path = os.path.join(out_dir, f"{tag}__{task}.jsonl")
     done = {}
-    if os.path.exists(out_path):  # resume
+    if os.path.exists(out_path):  # resume; items that failed (e.g. client timeout) are retried
         for line in open(out_path, encoding="utf-8"):
             r = json.loads(line)
-            done[r["id"]] = r
+            if r.get("finish") != "error":
+                done[r["id"]] = r
+        with open(out_path, "w", encoding="utf-8") as f:
+            for r in done.values():
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
     todo = [it for it in items if it["id"] not in done]
     print(f"[{tag}] {task}: {len(items)} items, {len(done)} cached, max_tokens={max_tokens}", flush=True)
 
