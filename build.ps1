@@ -32,7 +32,7 @@ function Invoke-Checked([string]$exe, [string[]]$argv) {
 
 if ($Target -in "engine", "all") {
     $src = Get-ChildItem (Join-Path $root "engine") -Filter *.c | ForEach-Object FullName
-    Invoke-Checked "clang" ($arch + $opt + @("-std=c11", "-Wall", "-Wextra", "-Wno-unused-parameter",
+    Invoke-Checked "clang" ($arch + $opt + @("-std=c11", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-missing-field-initializers",
         "-D_CRT_SECURE_NO_WARNINGS", "-fuse-ld=lld") + $src + @("-o", (Join-Path $out "psl.exe")))
     Write-Host "built build\psl.exe"
 }

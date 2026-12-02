@@ -7,6 +7,10 @@
 // --lock pins the always-read weights in RAM.
 // --warm touches every page of the model once before running.
 // -r N runs the whole prompt + generation N times in the same process (warm measurements, as llama-bench does).
+// --batch B feeds the prompt in batches of B tokens (model_forward_batch); --batch-check uses batches of
+// PSL_MAX_LOGITS and prints every position, to compare the batched path with the one-token path.
+// --mtp head.psw drafts up to --draft K tokens per step with the MTP head and verifies them in one batched target
+// forward pass (greedy: the output is the target's own greedy sequence).
 // --text prints only the generated text (statistics go to stderr).
 // --bench measures the kernel throughput per weight type instead.
 // --ref uses the reference (dequantize + float) row kernels instead of the NEON ones.
@@ -15,10 +19,12 @@
 #include <string.h>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <arm_neon.h>
 #include <psapi.h>
 
 #include "bench.h"
 #include "gemma4.h"
+#include "mtp.h"
 #include "ops.h"
 #include "pool.h"
 
@@ -64,16 +70,69 @@ static void warm_worker(void *arg, int ith, int nth) {
 }
 
 static int argmax(const float *x, int n) {
-    int b = 0;
-    for (int i = 1; i < n; i++)
-        if (x[i] > x[b]) b = i;
-    return b;
+    // the maximum with NEON, then the first index that holds it (same result as a scalar scan)
+    int i = 0;
+    float mx = x[0];
+    if (n >= 16) {
+        float32x4_t m0 = vld1q_f32(x), m1 = m0, m2 = m0, m3 = m0;
+        for (; i + 16 <= n; i += 16) {
+            m0 = vmaxq_f32(m0, vld1q_f32(x + i));
+            m1 = vmaxq_f32(m1, vld1q_f32(x + i + 4));
+            m2 = vmaxq_f32(m2, vld1q_f32(x + i + 8));
+            m3 = vmaxq_f32(m3, vld1q_f32(x + i + 12));
+        }
+        mx = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+    }
+    for (; i < n; i++) mx = x[i] > mx ? x[i] : mx;
+    for (i = 0; i < n; i++)
+        if (x[i] == mx) return i;
+    return 0;
+}
+
+// Handles the logits at position p (input token `in`): optional dump record, the printed line or text, and the next
+// input token once the prompt is consumed. Returns 1 when generation should stop.
+static int on_logits(model *m, int p, int in, const float *logits, double dt, int n_prompt, int text, int quiet,
+                     int *tok) {
+    if (m->dump) {
+        const float tf = (float)in;
+        const uint32_t len = 6, nd = 1;
+        const int64_t ne[4] = {1, 1, 1, 1};
+        const uint64_t n1 = 1;
+        fwrite(&len, 4, 1, m->dump);
+        fwrite("tokens", 1, 6, m->dump);
+        fwrite(&p, 4, 1, m->dump);
+        fwrite(&nd, 4, 1, m->dump);
+        fwrite(ne, 8, 4, m->dump);
+        fwrite(&n1, 8, 1, m->dump);
+        fwrite(&tf, 4, 1, m->dump);
+    }
+    const int next = argmax(logits, (int)m->hp.n_vocab);
+    if (text) {
+        if (p >= n_prompt - 1 && next != (int)m->hp.eot && next != (int)m->hp.eos) {
+            print_token(m, next);
+            fflush(stdout);
+        }
+    } else if (!quiet || p >= n_prompt - 1) {
+        int second = next == 0 ? 1 : 0;
+        for (int v = 0; v < (int)m->hp.n_vocab; v++)
+            if (v != next && logits[v] > logits[second]) second = v;
+        printf("pos %d token %d -> argmax %d (%.3f) margin %.3f %.1f ms '", p, in, next, logits[next],
+               logits[next] - logits[second], dt * 1e3);
+        print_token(m, next);
+        printf("'\n");
+        fflush(stdout);
+    }
+    if (p >= n_prompt - 1) {
+        *tok = next;
+        return next == (int)m->hp.eot || next == (int)m->hp.eos;
+    }
+    return 0;
 }
 
 int main(int argc, char **argv) {
-    const char *path = NULL, *tokens = NULL, *dump_path = NULL;
-    int n_gen = 0, threads = 8, ctx = 4096, ref = 0, quiet = 0, bench = 0, text = 0, n_done = 0, lock = 0, prefetch = 0, profile = 0,
-        warm = 0, reps = 1;
+    const char *path = NULL, *tokens = NULL, *dump_path = NULL, *mtp_path = NULL;
+    int n_gen = 0, threads = 10, ctx = 4096, ref = 0, quiet = 0, bench = 0, text = 0, n_done = 0, lock = 0, prefetch = 0, profile = 0,
+        warm = 0, reps = 1, batch = 1, batch_check = 0, n_draft = 3;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         const char *v = i + 1 < argc ? argv[i + 1] : "";
@@ -104,6 +163,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--profile")) profile = 1;
         else if (!strcmp(a, "--warm")) warm = 1;
         else if (!strcmp(a, "-r")) reps = atoi(v), i++;
+        else if (!strcmp(a, "--batch")) batch = atoi(v), i++;
+        else if (!strcmp(a, "--mtp")) mtp_path = v, i++;
+        else if (!strcmp(a, "--draft")) n_draft = atoi(v), i++;
+        else if (!strcmp(a, "--batch-check")) batch = PSL_MAX_LOGITS, batch_check = 1;
         else {
             fprintf(stderr, "unknown argument %s\n", a);
             return 1;
@@ -129,6 +192,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "loaded %s in %.2f s (%u layers, %u experts, %d threads, %s kernels)\n", path, now_s() - t0,
             m.hp.n_layer, m.hp.n_expert, threads, ref ? "reference" : "NEON");
     m.prefetch = prefetch;
+    m.no_softcap = text && !dump_path;  // --text only needs the argmax
     if (lock) {
         t0 = now_s();
         if (psw_lock_hot(&m.f) == 0)
@@ -148,6 +212,13 @@ int main(int argc, char **argv) {
         fprintf(stderr, "touched %.2f GB in %.2f s, %.2f GB of RAM still available\n", m.f.size / 1e9, now_s() - t0,
                 ms.ullAvailPhys / 1e9);
     }
+    static mtp d;
+    if (mtp_path) {
+        if (mtp_load(&d, mtp_path, &m) != 0) return 1;
+        if (n_draft > PSL_MAX_LOGITS - 1) n_draft = PSL_MAX_LOGITS - 1;
+        fprintf(stderr, "MTP head %s, %d drafts per step\n", mtp_path, n_draft);
+    }
+    static float h_tgt[8192], h_dft[8192];
     if (bench) {
         run_kernel_bench(&m, 5);
         model_free(&m);
@@ -164,60 +235,91 @@ int main(int argc, char **argv) {
 
     for (int rep = 0; rep < reps; rep++) {
         n_done = 0;
+        model_profile_reset();
         int tok = prompt[0];
         double t_prompt = 0, t_gen = 0;
         DWORD faults0 = 0;
-        for (int pos = 0; pos < n_prompt + n_gen && pos < ctx; pos++) {
+        int stop = 0, n_steps = 0, n_drafted = 0, n_accepted = 0;
+        double t_draft = 0, t_verify = 0, t_gen0 = 0;
+        for (int pos = 0; pos < n_prompt + n_gen && pos < ctx && !stop;) {
+            // prompt tokens go in chunks of `batch`; --batch-check takes chunks of PSL_MAX_LOGITS with every logit
+            int c = 1, all = 0;
+            if (batch > 1 && pos < n_prompt) {
+                c = n_prompt - pos < batch ? n_prompt - pos : batch;
+                if (c > ctx - pos) c = ctx - pos;
+                if (batch_check) {
+                    if (c > PSL_MAX_LOGITS) c = PSL_MAX_LOGITS;
+                    all = 1;
+                }
+            }
             if (pos < n_prompt) tok = prompt[pos];
             if (pos == n_prompt) {
-                model_profile_reset();  // the profile covers generation only
+                if (profile) {
+                    fprintf(stderr, "prompt ");
+                    model_profile_print(n_prompt);
+                }
+                model_profile_reset();  // from here the profile covers generation
                 PROCESS_MEMORY_COUNTERS pmc;
                 K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc);
                 faults0 = pmc.PageFaultCount;
+                t_gen0 = now_s();  // generation is timed on the wall clock, host work included
+            }
+            if (mtp_path && pos >= n_prompt) {
+                // draft K tokens after tok with the head, then verify tok + drafts in one batch
+                int K = n_draft, seq[PSL_MAX_LOGITS];
+                if (K > n_prompt + n_gen - pos - 1) K = n_prompt + n_gen - pos - 1;
+                if (K > ctx - pos - 1) K = ctx - pos - 1;
+                if (K < 0) K = 0;
+                seq[0] = tok;
+                t0 = now_s();
+                const float *hin = h_tgt;
+                for (int i = 0; i < K; i++) {
+                    seq[i + 1] = argmax(mtp_step(&d, &m, seq[i], pos, hin, h_dft), (int)d.hp.n_vocab);
+                    hin = h_dft;
+                }
+                const double t1 = now_s();
+                const float *logits = model_forward_batch(&m, seq, K + 1, pos, 1);
+                const double dt = now_s() - t0;
+                t_draft += t1 - t0;
+                t_verify += dt - (t1 - t0);
+                int j = 0;
+                for (;; j++) {
+                    stop = on_logits(&m, pos + j, seq[j], logits + (size_t)j * m.hp.n_vocab, dt / (K + 1), n_prompt,
+                                     text, quiet, &tok);
+                    n_done++;
+                    if (stop || j == K || tok != seq[j + 1]) break;
+                }
+                n_steps++;
+                n_drafted += K;
+                n_accepted += j;
+                memcpy(h_tgt, model_hidden(&m, j), sizeof(float) * m.hp.n_embd);
+                pos += j + 1;
+                continue;
             }
             t0 = now_s();
-            const float *logits = model_forward(&m, tok, pos);
+            const float *logits = c == 1 && !all ? model_forward(&m, tok, pos)
+                                                 : model_forward_batch(&m, prompt + pos, c, pos, all);
             const double dt = now_s() - t0;
-            if (m.dump) {
-                const float tf = (float)tok;
-                const uint32_t len = 6, nd = 1;
-                const int64_t ne[4] = {1, 1, 1, 1};
-                const uint64_t n1 = 1;
-                fwrite(&len, 4, 1, m.dump);
-                fwrite("tokens", 1, 6, m.dump);
-                fwrite(&pos, 4, 1, m.dump);
-                fwrite(&nd, 4, 1, m.dump);
-                fwrite(ne, 8, 4, m.dump);
-                fwrite(&n1, 8, 1, m.dump);
-                fwrite(&tf, 4, 1, m.dump);
-            }
-            const int next = argmax(logits, (int)m.hp.n_vocab);
-            int second = next == 0 ? 1 : 0;
-            for (int v = 0; v < (int)m.hp.n_vocab; v++)
-                if (v != next && logits[v] > logits[second]) second = v;
             if (pos < n_prompt) t_prompt += dt;
-            else t_gen += dt;
-            if (pos >= n_prompt) n_done++;
-            if (text) {
-                if (pos >= n_prompt - 1 && next != (int)m.hp.eot && next != (int)m.hp.eos) {
-                    print_token(&m, next);
-                    fflush(stdout);
-                }
-            } else if (!quiet || pos >= n_prompt - 1) {
-                printf("pos %d token %d -> argmax %d (%.3f) margin %.3f %.1f ms '", pos, tok, next, logits[next],
-                       logits[next] - logits[second], dt * 1e3);
-                print_token(&m, next);
-                printf("'\n");
-                fflush(stdout);
+            else n_done++;
+            for (int i = all ? 0 : c - 1; i < c && !stop; i++) {
+                const int p = pos + i, in = p < n_prompt ? prompt[p] : tok;
+                const float *lg = all ? logits + (size_t)i * m.hp.n_vocab : logits;
+                stop = on_logits(&m, p, in, lg, c == 1 ? dt : dt / c, n_prompt, text, quiet, &tok);
             }
-            if (pos >= n_prompt - 1) {
-                tok = next;
-                if (tok == (int)m.hp.eot || tok == (int)m.hp.eos) break;
-            }
+            if (mtp_path && pos + c == n_prompt)  // the head's first input state: the last prompt position
+                memcpy(h_tgt, model_hidden(&m, all ? c - 1 : 0), sizeof(float) * m.hp.n_embd);
+            pos += c;
         }
+        if (n_done > 0) t_gen = now_s() - t_gen0;
         if (text) printf("\n");
         fprintf(stderr, "prompt: %d tokens in %.2f s (%.1f t/s); generation: %d tokens, %.2f t/s\n", n_prompt, t_prompt,
                 t_prompt > 0 ? n_prompt / t_prompt : 0.0, n_done, n_done > 0 && t_gen > 0 ? n_done / t_gen : 0.0);
+        if (mtp_path && n_steps > 0)
+            fprintf(stderr, "MTP: %d steps, %d drafted, %d accepted (%.1f%%), %.2f tokens per step, drafting %.1f ms "
+                            "per step, verification %.1f ms per step\n",
+                    n_steps, n_drafted, n_accepted, 100.0 * n_accepted / (n_drafted ? n_drafted : 1),
+                    (double)n_done / n_steps, t_draft * 1e3 / n_steps, t_verify * 1e3 / n_steps);
         if (profile && n_done > 0) {
             PROCESS_MEMORY_COUNTERS pmc;
             K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc);
@@ -227,6 +329,7 @@ int main(int argc, char **argv) {
         }
     }
     if (m.dump) fclose(m.dump);
+    if (mtp_path) mtp_free(&d);
     model_free(&m);
     pool_shutdown();
     return 0;

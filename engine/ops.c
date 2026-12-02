@@ -30,11 +30,16 @@ static struct {
 
 static void run_chunk(const mv_chunk *c) {
     const mv_item *it = c->it;
-    if (g_mode == 0 || !kernel_rows(it->w, it->x, it->y, c->r0, c->r1)) {
+    if (g_mode == 0 || !kernel_rows(it, c->r0, c->r1)) {
+        const int nt = it->n > 1 ? it->n : 1;
+        const int64_t ldx = it->ldx ? it->ldx : it->w->ncols, ldy = it->ldy ? it->ldy : it->w->nrows;
         for (int64_t r = c->r0; r < c->r1; r++) {
             const uint8_t *row = it->w->data + (size_t)r * it->w->row_bytes;
-            it->y[r] = it->w->type == 0 ? vec_dot_f32((const float *)row, it->x, (int)it->w->ncols)
-                                        : dot_row_ref(it->w->type, row, it->x, it->w->ncols);
+            for (int t = 0; t < nt; t++) {
+                const float *x = it->x + t * ldx;
+                it->y[t * ldy + r] = it->w->type == 0 ? vec_dot_f32((const float *)row, x, (int)it->w->ncols)
+                                                      : dot_row_ref(it->w->type, row, x, it->w->ncols);
+            }
         }
     }
 }

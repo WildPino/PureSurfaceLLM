@@ -25,7 +25,7 @@ typedef struct {
     int n;
 } wset;
 
-static void run_set(const wset *s, int reps) {
+static void run_set(const wset *s, int reps, int nt) {
     if (s->n == 0) return;
     mv_item it[64];
     float *xs[64], *ys[64];
@@ -39,11 +39,11 @@ static void run_set(const wset *s, int reps) {
                 break;
             }
         if (!xs[i]) {
-            xs[i] = (float *)malloc(sizeof(float) * s->w[i].ncols);
-            for (int64_t j = 0; j < s->w[i].ncols; j++) xs[i][j] = (float)((j * 7919 % 2003) - 1001) / 1001.0f;
+            xs[i] = (float *)malloc(sizeof(float) * s->w[i].ncols * nt);
+            for (int64_t j = 0; j < s->w[i].ncols * nt; j++) xs[i][j] = (float)((j * 7919 % 2003) - 1001) / 1001.0f;
         }
-        ys[i] = (float *)malloc(sizeof(float) * s->w[i].nrows);
-        it[i] = (mv_item){&s->w[i], xs[i], ys[i]};
+        ys[i] = (float *)malloc(sizeof(float) * s->w[i].nrows * nt);
+        it[i] = (mv_item){&s->w[i], xs[i], ys[i], nt};
         bytes += (double)s->w[i].nrows * s->w[i].row_bytes;
     }
     double best = 1e9;
@@ -53,7 +53,8 @@ static void run_set(const wset *s, int reps) {
         const double dt = now_s() - t0;
         if (dt < best) best = dt;
     }
-    printf("%-34s %8.1f MB  best %7.2f ms  %6.1f GB/s\n", s->label, bytes / 1e6, best * 1e3, bytes / best / 1e9);
+    printf("%-34s %d tok %8.1f MB  best %7.2f ms  %6.1f GB/s\n", s->label, nt, bytes / 1e6, best * 1e3,
+           bytes / best / 1e9);
     for (int i = 0; i < s->n; i++) {
         int owner = 1;
         for (int k = 0; k < i; k++) owner &= xs[k] != xs[i];
@@ -91,5 +92,6 @@ void run_kernel_bench(model *m, int reps) {
         if (il < 4 && L->gate_up_exps.type == 17) sets[4].w[sets[4].n++] = L->gate_up_exps;
         if (il < 4 && L->down_exps.type == 20) sets[5].w[sets[5].n++] = L->down_exps;
     }
-    for (int i = 0; i < 6; i++) run_set(&sets[i], reps);
+    for (int i = 0; i < 6; i++)
+        for (int nt = 1; nt <= 4; nt++) run_set(&sets[i], reps, nt);
 }

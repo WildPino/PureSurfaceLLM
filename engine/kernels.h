@@ -6,4 +6,4 @@
 #include "ops.h"
 
 void kernel_prepare(const mv_item *items, int n);
-int kernel_rows(const weight *w, const float *x, float *y, int64_t r0, int64_t r1);
+int kernel_rows(const mv_item *it, int64_t r0, int64_t r1);

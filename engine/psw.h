@@ -22,6 +22,7 @@
 enum psw_type {
     PSW_F32 = 0,
     PSW_F16 = 1,
+    PSW_Q4_0 = 2,
     PSW_Q8_0 = 8,
     PSW_Q5_K = 13,
     PSW_Q6_K = 14,

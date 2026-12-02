@@ -13,6 +13,7 @@ typedef struct { uint8_t ql[QK_K / 2]; uint8_t qh[QK_K / 4]; int8_t scales[QK_K 
 typedef struct { uint16_t d; uint16_t qs[QK_K / 8]; uint8_t scales[QK_K / 32]; } block_iq2_xs;  // 74
 typedef struct { uint16_t d; uint8_t qs[3 * QK_K / 8]; } block_iq3_xxs;                        // 98
 typedef struct { uint16_t d; uint8_t qs[QK4_NL / 2]; } block_iq4_nl;                           // 18
+typedef block_iq4_nl block_q4_0;  // same layout: values (q - 8) instead of a codebook
 
 static inline float fp16_to_f32(uint16_t h) {
     __fp16 x;

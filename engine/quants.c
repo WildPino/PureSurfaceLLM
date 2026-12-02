@@ -19,7 +19,7 @@ _Static_assert(sizeof(block_iq4_nl) == 18, "iq4_nl");
 int type_block_elems(int type) {
     switch (type) {
         case PSW_F32: case PSW_F16: return 1;
-        case PSW_Q8_0: case PSW_IQ4_NL: return 32;
+        case PSW_Q8_0: case PSW_IQ4_NL: case PSW_Q4_0: return 32;
         default: return QK_K;
     }
 }
@@ -33,7 +33,7 @@ size_t type_block_bytes(int type) {
         case PSW_Q6_K: return sizeof(block_q6_K);
         case PSW_IQ2_XS: return sizeof(block_iq2_xs);
         case PSW_IQ3_XXS: return sizeof(block_iq3_xxs);
-        case PSW_IQ4_NL: return sizeof(block_iq4_nl);
+        case PSW_IQ4_NL: case PSW_Q4_0: return sizeof(block_iq4_nl);
     }
     fprintf(stderr, "unsupported tensor type %d\n", type);
     abort();
@@ -51,6 +51,7 @@ const char *type_name(int type) {
         case PSW_IQ2_XS: return "IQ2_XS";
         case PSW_IQ3_XXS: return "IQ3_XXS";
         case PSW_IQ4_NL: return "IQ4_NL";
+        case PSW_Q4_0: return "Q4_0";
     }
     return "?";
 }
@@ -170,6 +171,17 @@ static void dq_iq4_nl(const block_iq4_nl *x, float *y, int64_t nb) {
     }
 }
 
+static void dq_q4_0(const block_q4_0 *x, float *y, int64_t nb) {
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = fp16_to_f32(x[i].d);
+        for (int j = 0; j < QK4_NL / 2; ++j) {
+            y[j + 0] = d * ((x[i].qs[j] & 0xf) - 8);
+            y[j + QK4_NL / 2] = d * ((x[i].qs[j] >> 4) - 8);
+        }
+        y += QK4_NL;
+    }
+}
+
 void dequant_row(int type, const void *src, float *dst, int64_t n) {
     const int64_t nb = n / type_block_elems(type);
     assert(n % type_block_elems(type) == 0);
@@ -184,6 +196,7 @@ void dequant_row(int type, const void *src, float *dst, int64_t n) {
         case PSW_IQ2_XS: dq_iq2_xs(src, dst, nb); return;
         case PSW_IQ3_XXS: dq_iq3_xxs(src, dst, nb); return;
         case PSW_IQ4_NL: dq_iq4_nl(src, dst, nb); return;
+        case PSW_Q4_0: dq_q4_0(src, dst, nb); return;
     }
     fprintf(stderr, "dequant_row: unsupported type %d\n", type);
     abort();

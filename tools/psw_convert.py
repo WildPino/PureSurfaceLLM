@@ -19,7 +19,7 @@ NAME_LEN = 96
 HEADER_FMT = "<4I7Q"
 HPARAMS_FMT = f"<16I{MAX_LAYERS}I{MAX_LAYERS}B4f"
 TENSOR_FMT = f"<{NAME_LEN}s2I4Q2Q"
-SUPPORTED = {"F32", "F16", "Q8_0", "Q5_K", "Q6_K", "IQ2_XS", "IQ3_XXS", "IQ4_NL"}
+SUPPORTED = {"F32", "F16", "Q4_0", "Q8_0", "Q5_K", "Q6_K", "IQ2_XS", "IQ3_XXS", "IQ4_NL"}
 HOT_ALIGN = 64
 COLD_ALIGN = 64 * 1024
 PAGE = 4096
@@ -37,7 +37,8 @@ def field(r, key, default=None):
 def main(src, dst):
     r = GGUFReader(src)
     arch = field(r, "general.architecture")
-    assert arch == "gemma4", arch
+    # gemma4: the model; gemma4-assistant: its MTP draft head (no experts; embedding_length_out is the target's width)
+    assert arch in ("gemma4", "gemma4-assistant"), arch
     a = lambda k, d=None: field(r, f"{arch}.{k}", d)
 
     n_layer = a("block_count")
@@ -49,10 +50,10 @@ def main(src, dst):
     hp = struct.pack(
         HPARAMS_FMT,
         n_layer, a("embedding_length"), a("attention.head_count"), a("feed_forward_length"),
-        a("expert_count"), a("expert_used_count"), a("expert_feed_forward_length"), len(tokens),
+        a("expert_count", 0), a("expert_used_count", 0), a("expert_feed_forward_length", 0), len(tokens),
         a("attention.key_length_swa"), a("attention.key_length"), a("attention.sliding_window"),
         field(r, "tokenizer.ggml.bos_token_id"),
-        field(r, "tokenizer.ggml.eos_token_id"), eot, 0, 0,
+        field(r, "tokenizer.ggml.eos_token_id"), eot, a("embedding_length_out", 0), 0,
         *(kvh + [0] * (MAX_LAYERS - n_layer)),
         *([int(s) for s in swa] + [0] * (MAX_LAYERS - n_layer)),
         a("rope.freq_base"), a("rope.freq_base_swa"), a("attention.layer_norm_rms_epsilon"),

@@ -5,6 +5,8 @@
 
 #include "psw.h"
 
+#define PSL_MAX_BATCH 128  // most tokens per model_forward_batch call
+
 typedef struct {
     int type;
     int64_t ncols, nrows;
@@ -22,7 +24,8 @@ typedef struct {
     weight gate_up_exps, down_exps;      // [n_expert] x (2*n_ff_exp rows) and [n_expert] x (n_embd rows)
     const float *down_exps_scale;        // [n_expert]
     float out_scale;
-    int swa, n_kv, head_dim, kv_len;     // kv_len: ring size (window) or max context
+    int swa, n_kv, head_dim, window;     // window: positions seen by a token (max context on global layers)
+    int kv_len;                          // cache rows: window + PSL_MAX_BATCH on sliding-window layers, else max context
     uint16_t *k_cache, *v_cache;         // f16 [kv_len][n_kv][head_dim], as llama.cpp's default KV type
 } layer;
 
@@ -36,16 +39,28 @@ typedef struct {
     // scratch
     float *x, *h, *q, *k, *v, *att, *a, *x1, *mlp_g, *mlp_u, *mlp, *moe_in, *router_in, *router_logits;
     float *eg, *ed, *moe, *logits;
+    const float *hout;  // post-final-norm hidden states of the last forward call, one row per returned logits row
     // vocab (pointers into the mapped file)
     const char **tok_text;
     uint32_t *tok_len;
+    struct batch_scratch *b;  // buffers of model_forward_batch, allocated on first use
     FILE *dump;  // when set, intermediate tensors are written in the llama-dump record format
     int prefetch;  // issue PrefetchVirtualMemory for the selected experts right after the router
+    int no_softcap;  // skip the final tanh softcap (monotonic: the argmax does not change), when only the argmax is used
 } model;
 
 int model_load(model *m, const char *path, int max_ctx);
 void model_free(model *m);
 // Runs one token at position pos (positions must be fed in order from 0) and returns the logits [n_vocab].
 const float *model_forward(model *m, int token, int pos);
+// Runs n tokens (n <= PSL_MAX_BATCH) at positions pos0 .. pos0 + n - 1, as one batch: every weight is read once for
+// the whole batch. Returns the logits of the last token, or of all n tokens ([n][n_vocab], n <= PSL_MAX_LOGITS) when
+// all_logits is set.
+#define PSL_MAX_LOGITS 8
+const float *model_forward_batch(model *m, const int *tokens, int n, int pos0, int all_logits);
+// Post-final-norm hidden state [n_embd] behind logits row i of the last forward call (the MTP head's input).
+static inline const float *model_hidden(const model *m, int i) { return m->hout + (size_t)i * m->hp.n_embd; }
+// Attention of nh query heads q [nh][head_dim] against the cached positions lo .. hi of layer L, into out.
+void model_attention(const layer *L, int nh, int lo, int hi, const float *q, float *out);
 void model_profile_print(int n_tokens);  // time per phase, accumulated since the last reset
 void model_profile_reset(void);
