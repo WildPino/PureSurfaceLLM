@@ -791,3 +791,39 @@ all but its last ~512 tokens or more). The last prompt token always runs, for it
   prefilled in one run with the same batches: generated text bit-identical (64 tokens). From a reused state MTP output
   stays identical to plain decoding.
 - A file from another model or cache type is ignored (0 tokens reused).
+
+## Phase 5
+
+### P5.1 — Tokenizer and HTTP server (2026-12-02)
+
+**Tokenizer.** `engine/tokenizer.c` reproduces llama.cpp's Gemma 4 tokenizer: control tokens split out, spaces
+escaped to U+2581, pieces cut at newline runs, BPE merges by rank (515k merges), `<0xNN>` byte fallback
+(`tools/tok_export.py` exports the vocabulary and merges from the GGUF). Against llama.cpp on 16 texts — chat
+template, Italian, code, emoji and scripts, control characters, whitespace runs, inline special tokens, a 3.2k- and a
+31.6k-token document — the ids are identical. The 31.6k-token document takes 11 ms.
+
+**Server.** `psl --serve PORT`: `POST /v1/chat/completions` (OpenAI format, streaming as server-sent events),
+`GET /v1/models`, `GET /health`, `POST /tokenize`. The prompt follows the GGUF's chat template (system prompt, thinking
+on request, tool declarations, tool calls and responses, earlier answers without their thinking). The output is split
+into `reasoning_content`, `content` and `tool_calls` (Gemma's call syntax converted to JSON arguments). `temperature:
+0` is greedy and exactly the plain decoding; otherwise temperature / top-k / top-p / min-p sampling (defaults 1.0, 64,
+0.95, the model card's), with MTP drafts accepted with their probability under the target distribution (speculative
+sampling with a deterministic draft, so the output distribution is the target's). The KV cache of the last
+conversation stays in memory and the next request reuses the shared prefix.
+
+Checks on the running server (MTP on, 10 threads):
+
+| Request | Result |
+|---|---|
+| greedy, one question | "La capitale d'Italia è Roma." |
+| second turn of a conversation | 31 of 75 prompt tokens reused, prompt 559 ms |
+| streaming | 36 events, finish reason and usage in the last chunk |
+| thinking on | 395 characters of reasoning, then "391" for 17 × 23 |
+| tool call, then the tool's answer | `get_weather {"city":"Milano","unit":"celsius"}`, then "A Milano ci sono 7°C e c'è nebbia." (93 of 142 tokens reused) |
+| sampling, seeds 1 and 2 | two different haiku |
+
+Greedy MTP steps carried 2.2–3.7 tokens; with sampling 1.5 (drafts are accepted with their probability, not only when
+they are the top token).
+
+A follow-up turn re-runs the previous answer: the template writes earlier model turns without the empty thought
+channel that ends the generation prompt, so the shared prefix stops there.

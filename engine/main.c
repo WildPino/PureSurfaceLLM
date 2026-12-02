@@ -29,6 +29,9 @@
 // keeps it in f16.
 // --prompt-cache FILE reuses the KV state saved in FILE for a prompt that starts the same way (prefilling only the
 // rest), and saves the state after the prompt into FILE.
+// --serve PORT runs an OpenAI-compatible HTTP server instead (POST /v1/chat/completions; --host ADDR, default
+// 127.0.0.1; --name for the model id; -n is the default completion limit; --tok the tokenizer file, default the model
+// path with .tok).
 // --no-att-multi runs the attention of MTP verification batches one token at a time (A/B tests).
 // --no-qk-mmla computes the global layers' 8-bit attention scores with SDOT instead of SMMLA (A/B tests).
 // --att-bench times the one-token attention on a sliding-window and a global layer at several cache depths (use --ctx).
@@ -46,6 +49,7 @@
 #include "kernels.h"
 #include "gemma4.h"
 #include "tokenizer.h"
+#include "server.h"
 #include "mtp.h"
 #include "ops.h"
 #include "pool.h"
@@ -220,7 +224,8 @@ static int on_logits(model *m, int p, int in, const float *logits, double dt, in
 
 int main(int argc, char **argv) {
     const char *path = NULL, *tokens = NULL, *dump_path = NULL, *mtp_path = NULL, *vocab_path = NULL, *ids_out = NULL,
-               *prompt_cache = NULL, *tok_path = NULL, *tokenize_path = NULL;
+               *prompt_cache = NULL, *tok_path = NULL, *tokenize_path = NULL, *host = NULL, *name = NULL;
+    int serve_port = 0;
     int n_gen = 0, threads = 10, ctx = 4096, ref = 0, quiet = 0, bench = 0, text = 0, n_done = 0, lock = 0, prefetch = 0, profile = 0,
         warm = 0, reps = 1, batch = 0, batch_check = 0, n_draft = 3, mtp_log = 0, verify_bench = 0, ab = 0, draft_n = 0, ab_batch = 0, ab_tile8 = 0, ab_att = 0;
     float p_min = 0.85f;  // P3.2: K = 3, P = 0.85 is the fastest setting measured
@@ -272,6 +277,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--prompt-cache")) prompt_cache = v, i++;
         else if (!strcmp(a, "--tok")) tok_path = v, i++;
         else if (!strcmp(a, "--tokenize")) tokenize_path = v, i++;
+        else if (!strcmp(a, "--serve")) serve_port = atoi(v), i++;
+        else if (!strcmp(a, "--host")) host = v, i++;
+        else if (!strcmp(a, "--name")) name = v, i++;
         else if (!strcmp(a, "--no-gemm")) kernel_set_gemm(0);
         else if (!strcmp(a, "--no-tile8")) kernel_set_tile8(0);
         else if (!strcmp(a, "--no-qk-mmla")) model_set_qk_mmla(0);
@@ -287,7 +295,7 @@ int main(int argc, char **argv) {
         }
     }
     if (tokenize_path) return run_tokenize(tok_path ? tok_path : default_tok_path(path), tokenize_path);
-    if (!path || (!tokens && !bench)) {
+    if (!path || (!tokens && !bench && !serve_port)) {
         fprintf(stderr, "usage: psl -m model.psw --tokens 2,105,... [-n gen] [-t threads] [--ctx n] [--dump f] [--ref]\n");
         return 1;
     }
@@ -351,6 +359,23 @@ int main(int argc, char **argv) {
         fprintf(stderr, "MTP head %s, %d drafts per step\n", mtp_path, n_draft);
     }
     static float h_tgt[8192], h_dft[8192];
+    if (serve_port) {
+        static tokenizer tk;
+        const char *tp = tok_path ? tok_path : default_tok_path(path);
+        if (tok_load(&tk, tp) != 0) {
+            fprintf(stderr, "cannot load the tokenizer %s (make it with tools/tok_export.py)\n", tp);
+            return 1;
+        }
+        const char *base = path;  // the model id: the file name without its extension
+        for (const char *c = path; *c; c++)
+            if (*c == '\\' || *c == '/') base = c + 1;
+        static char model_name[256];
+        snprintf(model_name, sizeof model_name, "%s", name ? name : base);
+        char *dot = strrchr(model_name, '.');
+        if (!name && dot) *dot = 0;
+        const server_opts so = {host, serve_port, model_name, n_draft, n_gen > 0 ? n_gen : 4096};
+        return server_run(&m, mtp_path ? &d : NULL, &tk, &so);
+    }
     if (bench) {
         if (bench == 2) run_gemm_check(&m);
         else if (bench == 3) run_gemm_bench(&m);

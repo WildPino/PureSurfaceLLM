@@ -3,7 +3,7 @@
 A **smart** local LLM with 32k context and a runtime written and tuned for **one** machine only: Surface Pro 11,
 Snapdragon X Plus X1P-64-100, 16 GB unified LPDDR5x. Portability is an explicit non-goal.
 
-## Status: Phase 4 — own engine on Gemma 4 26B-A4B (UD-Q2_K_XL): decode with MTP ×1.58 llama.cpp (G3 awaiting sign-off), prefill ×3.08 llama.cpp; 32k context with an 8-bit KV cache (decode at 32k 92% of empty context)
+## Status: Phase 5 — own engine on Gemma 4 26B-A4B (UD-Q2_K_XL): decode with MTP ×1.58 llama.cpp (G3 awaiting sign-off), prefill ×3.08 llama.cpp; 32k context with an 8-bit KV cache (decode at 32k 92% of empty context); OpenAI-compatible server
 
 | Document | Contents |
 |---|---|
@@ -20,7 +20,16 @@ powershell -ExecutionPolicy Bypass -File build.ps1 all          # build\psl.exe 
 $env:PYTHONPATH = "C:\Develop\ext\llama.cpp\gguf-py"
 python tools\psw_convert.py models\gemma-4-26B-A4B-it-UD-Q2_K_XL.gguf models\gemma-4-26B-A4B-it-UD-Q2_K_XL.psw
 python tools\psw_convert.py models\mtp-gemma-4-26B-A4B-it-Q4_0.gguf models\mtp-gemma-4-26B-A4B-it-Q4_0.psw   # MTP draft head
+python tools	ok_export.py models\gemma-4-26B-A4B-it-UD-Q2_K_XL.gguf models\gemma-4-26B-A4B-it-UD-Q2_K_XL.tok   # tokenizer
 powershell -File tools\psl.ps1 -Prompt "What is the capital of Italy?" -N 256
+```
+
+OpenAI-compatible server (`POST /v1/chat/completions`, streaming, tools, thinking via
+`chat_template_kwargs.enable_thinking`; `temperature: 0` is greedy and exact):
+
+```powershell
+build\psl.exe -m models\gemma-4-26B-A4B-it-UD-Q2_K_XL.psw --ctx 32768 --serve 8080 `
+    --mtp models\mtp-gemma-4-26B-A4B-it-Q4_0.psw --draft-vocab data\gemma4-draft-vocab.txt --draft-n 32768
 ```
 
 - `engine/`: the C engine (`psl.exe`): `.psw` loader, Gemma 4 forward pass (one token or a batch), NEON kernels,
@@ -31,10 +40,12 @@ powershell -File tools\psl.ps1 -Prompt "What is the capital of Italy?" -N 256
   measures the speedup.
 - `tools/llama-dump`: runs llama.cpp as the reference and dumps every intermediate tensor; `tools/compare_dump.py`
   and `tools/g2_agree.py` compare it with the engine (gate G2).
-- The tokenizer is llama.cpp's (vocabulary only, read from the GGUF); the engine itself works on token ids.
+- `engine/tokenizer.c`: Gemma 4's tokenizer, the same ids as llama.cpp's (`psl --tokenize FILE`); `engine/server.c`:
+  the HTTP server, with the chat template, tool-call parsing, sampling (speculative with the MTP head) and the KV cache
+  of the last conversation reused for the next turn. `--prompt-cache FILE` keeps a prompt's KV state on disk.
 - Measuring: `psl -m model.psw --tokens-file ids.txt -n 128 -q -r 6 --profile` runs prompt + generation six times in one
   process and prints the time per phase; `psl -m model.psw --bench` prints the kernel throughput per weight type.
-  Current numbers are in [bench/RESULTS.md](bench/RESULTS.md) (P2.1–P3.3).
+  Current numbers are in [bench/RESULTS.md](bench/RESULTS.md).
 
 ## In short
 

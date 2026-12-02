@@ -101,7 +101,7 @@ document re-asked in 2.0 s instead of 23.6). MTP at 32k gains little over plain 
 
 ## Phase 5 — Real use and wrap-up (days 22–28)
 
-- [ ] HTTP server with a `/v1/chat/completions` API (streaming), chat template, tool calling.
+- [x] HTTP server with a `/v1/chat/completions` API (streaming), chat template, tool calling (P5.1).
 - [ ] Final report: table baseline → v0 → MTP → prefill, with quality at every step.
 
 **Gate G5**: one week of daily use with no crashes; final numbers reproducible with a single script.

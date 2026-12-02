@@ -4,7 +4,9 @@
 
 `engine/quant_tables.h` contains codebook tables, and `engine/quants.c` follows the block layouts and
 dequantization formulas, of the ggml quantization types (https://github.com/ggml-org/llama.cpp).
-`tools/llama-dump` links llama.cpp as the reference implementation.
+`tools/llama-dump` links llama.cpp as the reference implementation. `engine/tokenizer.c` follows the steps of
+llama.cpp's Gemma 4 tokenizer (`src/llama-vocab.cpp`), and `engine/server.c` the logic of the chat template stored
+in Gemma 4's GGUF files.
 
 ```
 MIT License
