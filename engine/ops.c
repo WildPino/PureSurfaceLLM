@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 
 #include "kernels.h"
 #include "pool.h"
@@ -46,13 +48,32 @@ static void run_chunk(const mv_chunk *c) {
     }
 }
 
+// --profile statistics: time spent quantizing activations, and the mean time threads wait for the last one
+static int g_stats;
+static double st_prep, st_idle, st_total;
+static int64_t mv_done[64];
+
+static inline int64_t ticks(void) {
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return t.QuadPart;
+}
+
+void matvec_stats(int on) { g_stats = on; }
+
+void matvec_stats_get(double *prep, double *idle, double *total) {
+    *prep = st_prep, *idle = st_idle, *total = st_total;
+    st_prep = st_idle = st_total = 0;
+}
+
 static void mv_worker(void *arg, int ith, int nth) {
-    (void)arg, (void)ith, (void)nth;
+    (void)arg, (void)nth;
     for (;;) {
         const int c = atomic_fetch_add_explicit(&J.next, 1, memory_order_relaxed);
-        if (c >= J.n_chunks) return;
+        if (c >= J.n_chunks) break;
         run_chunk(&J.chunks[c]);
     }
+    if (g_stats && ith < 64) mv_done[ith] = ticks();
 }
 
 // relative cost of one row of an item: its bytes for up to 4 tokens (the row kernels read each row once), and
@@ -93,8 +114,22 @@ void matvec_multi(const mv_item *items, int n) {
         }
     }
     atomic_store_explicit(&J.next, 0, memory_order_relaxed);
+    const int64_t t0 = g_stats ? ticks() : 0;
     if (g_mode == 1) kernel_prepare(items, n);  // quantize the activations once per distinct input
+    const int64_t t1 = g_stats ? ticks() : 0;
     pool_run(mv_worker, NULL);
+    if (g_stats) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        const int nth = pool_size() < 64 ? pool_size() : 64;
+        int64_t last = 0;
+        double sum = 0;
+        for (int i = 0; i < nth; i++) last = mv_done[i] > last ? mv_done[i] : last;
+        for (int i = 0; i < nth; i++) sum += (double)(last - mv_done[i]);
+        st_prep += (double)(t1 - t0) / f.QuadPart;
+        st_idle += sum / nth / f.QuadPart;
+        st_total += (double)(ticks() - t0) / f.QuadPart;
+    }
 }
 
 float vec_dot_f32(const float *a, const float *b, int n) {

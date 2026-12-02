@@ -26,7 +26,7 @@ typedef struct {
     float out_scale;
     int swa, n_kv, head_dim, window;     // window: positions seen by a token (max context on global layers)
     int kv_len;                          // cache rows: window + PSL_MAX_BATCH on sliding-window layers, else max context
-    uint16_t *k_cache, *v_cache;         // f16 [kv_len][n_kv][head_dim], as llama.cpp's default KV type
+    uint16_t *k_cache, *v_cache;         // f16 [n_kv][kv_len][head_dim] (each head contiguous), as llama.cpp's KV type
 } layer;
 
 typedef struct {
@@ -64,3 +64,7 @@ static inline const float *model_hidden(const model *m, int i) { return m->hout 
 void model_attention(const layer *L, int nh, int lo, int hi, const float *q, float *out);
 void model_profile_print(int n_tokens);  // time per phase, accumulated since the last reset
 void model_profile_reset(void);
+void model_profile_faults(int on);  // also count page faults per phase
+// batched prefill attention by tiles of tokens (1, the default), one token at a time (0, for A/B tests), or both with
+// the difference printed (2)
+void model_set_tiled_attention(int on);

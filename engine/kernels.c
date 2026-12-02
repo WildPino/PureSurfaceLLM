@@ -639,17 +639,17 @@ MT_DISPATCH(dot_iq2_xs_mt, iq2xs_mt, block_iq2_xs)
 // whose results are identical to the one-token path.
 
 #define GEMM_MIN 5
-static int g_gemm = 1;  // kernel_set_gemm(0) keeps the row kernels for every batch size (tests)
+static int g_gemm = 1;  // 0: the row kernels for every batch size (tests); 2: decode the panels only (timing)
 void kernel_set_gemm(int on) { g_gemm = on; }
 #define GEMM_MAX_COLS 16384
 
 typedef struct {
-    int8_t q[4][GEMM_MAX_COLS];                       // decoded weights, one row each
-    _Alignas(16) int8_t qp[2][2 * GEMM_MAX_COLS];      // the same as row pairs: 8 bytes of row 2p, 8 of row 2p + 1, ...
+    _Alignas(16) int8_t qp[2][2 * GEMM_MAX_COLS];      // decoded weights as row pairs: 8 bytes of row 2p, 8 of 2p + 1, ...
     _Alignas(16) int32_t sc[GEMM_MAX_COLS / 16][2][4]; // Q8_K form: per 16 weights and row pair, [s_r0, s_r0, s_r1, s_r1]
     _Alignas(16) float d[GEMM_MAX_COLS / 32][2][4];    // block scales (per 256 or per 32) per row pair, same pattern
     _Alignas(16) float mins[GEMM_MAX_COLS / 32][4];    // Q5_K: dmin * min per 32 weights, [group][row]
     int has_mins;
+    int sc32;  // the sub-block scales go per 32 weights (Q5_K; sc holds each one twice)
 } gemm_panel;
 
 static _Thread_local gemm_panel *g_panel;
@@ -663,13 +663,20 @@ static inline void panel_sc(gemm_panel *P, int64_t s, int r, int32_t sc) {
     P->sc[s][r >> 1][(r & 1) * 2 + 1] = sc;
 }
 
+// 16 decoded weights at column c (relative to qp) into the row-pair layout: two runs of 8
+static inline void put16(int8_t *qp, int c, int8x16_t v) {
+    vst1_s8(qp + 2 * c, vget_low_s8(v));
+    vst1_s8(qp + 2 * c + 16, vget_high_s8(v));
+}
+
 // decodes weight row `row` (nc columns) into slot r of the panel; returns 0 for types without a GEMM path
 static int panel_decode(gemm_panel *P, int r, int type, const uint8_t *row, int64_t nc) {
-    int8_t *q = P->q[r];
+    // column c of row r goes to qp[r / 2][2 * c + 8 * (r % 2)] in 8-byte runs (the SMMLA operand layout)
+    int8_t *qp = P->qp[r >> 1] + 8 * (r & 1);
     switch (type) {
         case PSW_IQ2_XS: {
             const block_iq2_xs *w = (const block_iq2_xs *)row;
-            for (int64_t i = 0; i < nc / QK_K; i++, q += QK_K) {
+            for (int64_t i = 0; i < nc / QK_K; i++, qp += 2 * QK_K) {
                 panel_d(P, i, r, 0.125f * fp16_to_f32(w[i].d));
                 for (int s = 0; s < 16; s++) {
                     const int nib = (w[i].scales[s / 2] >> (4 * (s & 1))) & 0xf;
@@ -679,20 +686,21 @@ static int panel_decode(gemm_panel *P, int r, int type, const uint8_t *row, int6
                     uint64_t c01, c23;
                     memcpy(&c01, w[i].qs + 8 * j, 8);
                     memcpy(&c23, w[i].qs + 8 * j + 4, 8);
-                    vst1q_s8(q + 64 * j, iq2xs_pair(c01, 0));
-                    vst1q_s8(q + 64 * j + 16, iq2xs_pair(c01, 1));
-                    vst1q_s8(q + 64 * j + 32, iq2xs_pair(c23, 0));
-                    vst1q_s8(q + 64 * j + 48, iq2xs_pair(c23, 1));
+                    put16(qp, 64 * j, iq2xs_pair(c01, 0));
+                    put16(qp, 64 * j + 16, iq2xs_pair(c01, 1));
+                    put16(qp, 64 * j + 32, iq2xs_pair(c23, 0));
+                    put16(qp, 64 * j + 48, iq2xs_pair(c23, 1));
                 }
             }
             P->has_mins = 0;
+            P->sc32 = 0;
             return 1;
         }
         case PSW_Q6_K: {
             const block_q6_K *w = (const block_q6_K *)row;
             const uint8x16_t m4 = vdupq_n_u8(0x0f), m3 = vdupq_n_u8(0x03);
             const int8x16_t off = vdupq_n_s8(32);
-            for (int64_t i = 0; i < nc / QK_K; i++, q += QK_K) {
+            for (int64_t i = 0; i < nc / QK_K; i++, qp += 2 * QK_K) {
                 panel_d(P, i, r, fp16_to_f32(w[i].d));
                 for (int s = 0; s < 16; s++) panel_sc(P, i * 16 + s, r, w[i].scales[s]);
                 const uint8_t *ql = w[i].ql, *qh = w[i].qh;
@@ -700,23 +708,24 @@ static int panel_decode(gemm_panel *P, int r, int type, const uint8_t *row, int6
                     for (int k = 0; k < 2; k++) {
                         const uint8x16_t l0 = vld1q_u8(ql + 16 * k), l1 = vld1q_u8(ql + 32 + 16 * k);
                         const uint8x16_t h = vld1q_u8(qh + 16 * k);
-                        int8_t *o = q + 128 * half + 16 * k;
-                        vst1q_s8(o, vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(l0, m4), vshlq_n_u8(vandq_u8(h, m3), 4))), off));
-                        vst1q_s8(o + 32, vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(l1, m4), vshlq_n_u8(vandq_u8(vshrq_n_u8(h, 2), m3), 4))), off));
-                        vst1q_s8(o + 64, vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(l0, 4), vshlq_n_u8(vandq_u8(vshrq_n_u8(h, 4), m3), 4))), off));
-                        vst1q_s8(o + 96, vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(l1, 4), vshlq_n_u8(vshrq_n_u8(h, 6), 4))), off));
+                        const int o = 128 * half + 16 * k;
+                        put16(qp, o, vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(l0, m4), vshlq_n_u8(vandq_u8(h, m3), 4))), off));
+                        put16(qp, o + 32, vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(l1, m4), vshlq_n_u8(vandq_u8(vshrq_n_u8(h, 2), m3), 4))), off));
+                        put16(qp, o + 64, vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(l0, 4), vshlq_n_u8(vandq_u8(vshrq_n_u8(h, 4), m3), 4))), off));
+                        put16(qp, o + 96, vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(l1, 4), vshlq_n_u8(vshrq_n_u8(h, 6), 4))), off));
                     }
                     ql += 64;
                     qh += 32;
                 }
             }
             P->has_mins = 0;
+            P->sc32 = 0;
             return 1;
         }
         case PSW_Q5_K: {
             const block_q5_K *w = (const block_q5_K *)row;
             const uint8x16_t m4 = vdupq_n_u8(0x0f), one = vdupq_n_u8(1);
-            for (int64_t i = 0; i < nc / QK_K; i++, q += QK_K) {
+            for (int64_t i = 0; i < nc / QK_K; i++, qp += 2 * QK_K) {
                 uint32_t u[4];
                 memcpy(u, w[i].scales, 12);
                 u[3] = ((u[2] >> 4) & 0x0f0f0f0f) | (((u[1] >> 6) & 0x03030303) << 4);
@@ -739,22 +748,25 @@ static int panel_decode(gemm_panel *P, int r, int type, const uint8_t *row, int6
                     const int8x16_t sh0 = vdupq_n_s8((int8_t)(-2 * j)), sh1 = vdupq_n_s8((int8_t)(-2 * j - 1));
                     const uint8x16_t b00 = vandq_u8(vshlq_u8(h0, sh0), one), b01 = vandq_u8(vshlq_u8(h1, sh0), one);
                     const uint8x16_t b10 = vandq_u8(vshlq_u8(h0, sh1), one), b11 = vandq_u8(vshlq_u8(h1, sh1), one);
-                    vst1q_s8(q + 64 * j, vreinterpretq_s8_u8(vorrq_u8(vandq_u8(l0, m4), vshlq_n_u8(b00, 4))));
-                    vst1q_s8(q + 64 * j + 16, vreinterpretq_s8_u8(vorrq_u8(vandq_u8(l1, m4), vshlq_n_u8(b01, 4))));
-                    vst1q_s8(q + 64 * j + 32, vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(l0, 4), vshlq_n_u8(b10, 4))));
-                    vst1q_s8(q + 64 * j + 48, vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(l1, 4), vshlq_n_u8(b11, 4))));
+                    put16(qp, 64 * j, vreinterpretq_s8_u8(vorrq_u8(vandq_u8(l0, m4), vshlq_n_u8(b00, 4))));
+                    put16(qp, 64 * j + 16, vreinterpretq_s8_u8(vorrq_u8(vandq_u8(l1, m4), vshlq_n_u8(b01, 4))));
+                    put16(qp, 64 * j + 32, vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(l0, 4), vshlq_n_u8(b10, 4))));
+                    put16(qp, 64 * j + 48, vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(l1, 4), vshlq_n_u8(b11, 4))));
                 }
             }
             P->has_mins = 1;
+            P->sc32 = 1;
             return 1;
         }
         case PSW_Q8_0: {
             const block_q8_0 *w = (const block_q8_0 *)row;
-            for (int64_t i = 0; i < nc / QK8_0; i++, q += QK8_0) {
+            for (int64_t i = 0; i < nc / QK8_0; i++, qp += 2 * QK8_0) {
                 panel_d(P, i, r, fp16_to_f32(w[i].d));
-                memcpy(q, w[i].qs, QK8_0);
+                put16(qp, 0, vld1q_s8(w[i].qs));
+                put16(qp, 16, vld1q_s8(w[i].qs + 16));
             }
             P->has_mins = 0;
+            P->sc32 = 0;
             return 1;
         }
         case PSW_IQ4_NL:
@@ -762,13 +774,14 @@ static int panel_decode(gemm_panel *P, int r, int type, const uint8_t *row, int6
             const block_iq4_nl *w = (const block_iq4_nl *)row;
             const int8x16_t values = vld1q_s8(type == PSW_Q4_0 ? kvalues_q4_0 : kvalues_iq4nl);
             const uint8x16_t m4 = vdupq_n_u8(0x0f);
-            for (int64_t i = 0; i < nc / QK4_NL; i++, q += QK4_NL) {
+            for (int64_t i = 0; i < nc / QK4_NL; i++, qp += 2 * QK4_NL) {
                 panel_d(P, i, r, fp16_to_f32(w[i].d));
                 const uint8x16_t b = vld1q_u8(w[i].qs);
-                vst1q_s8(q, vqtbl1q_s8(values, vandq_u8(b, m4)));
-                vst1q_s8(q + 16, vqtbl1q_s8(values, vshrq_n_u8(b, 4)));
+                put16(qp, 0, vqtbl1q_s8(values, vandq_u8(b, m4)));
+                put16(qp, 16, vqtbl1q_s8(values, vshrq_n_u8(b, 4)));
             }
             P->has_mins = 0;
+            P->sc32 = 0;
             return 1;
         }
     }
@@ -778,8 +791,11 @@ static int panel_decode(gemm_panel *P, int r, int type, const uint8_t *row, int6
 // two 8-byte halves from two rows into one SMMLA operand
 #define PAIR(a, b) vcombine_s8(vld1_s8(a), vld1_s8(b))
 
-// 4 decoded rows x 4 tokens with Q8_K activations: out[t][r]
-static void gemm_tile_k(const gemm_panel *P, const block_q8_K *const *a, int64_t nb, float out[4][4]) {
+// 4 decoded rows x 4 tokens with Q8_K activations: out[t][r]. `per` is the number of weights per integer sub-block
+// scale (16, or 32 for Q5_K): each 2 x 2 SMMLA result is multiplied by its scales once per sub-block, and those
+// integer multiplies compete with SMMLA for the same pipe, so fewer sub-blocks are faster.
+static inline __attribute__((always_inline)) void tile_k_body(const gemm_panel *P, const block_q8_K *const *a,
+                                                              int64_t nb, float out[4][4], const int per) {
     float32x4_t f[4] = {vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0)};  // [rowpair * 2 + tokpair]
     float32x4_t mt[4] = {vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0)}; // mins, per token, [row]
     const int32x4_t z = vdupq_n_s32(0);
@@ -787,17 +803,17 @@ static void gemm_tile_k(const gemm_panel *P, const block_q8_K *const *a, int64_t
         int32x4_t acc[4] = {z, z, z, z};
         const int8_t *qa = P->qp[0] + 2 * i * QK_K, *qb = P->qp[1] + 2 * i * QK_K;
         const int8_t *a0 = a[0][i].qs, *a1 = a[1][i].qs, *a2 = a[2][i].qs, *a3 = a[3][i].qs;
-        for (int s = 0; s < 16; s++) {
-            const int o = 16 * s;
-            const int8x16_t A0 = vld1q_s8(qa + 2 * o), A1 = vld1q_s8(qb + 2 * o);
-            const int8x16_t B0 = PAIR(a0 + o, a1 + o), B1 = PAIR(a2 + o, a3 + o);
-            const int8x16_t A0b = vld1q_s8(qa + 2 * o + 16), A1b = vld1q_s8(qb + 2 * o + 16);
-            const int8x16_t B0b = PAIR(a0 + o + 8, a1 + o + 8), B1b = PAIR(a2 + o + 8, a3 + o + 8);
-            const int32x4_t p00 = vmmlaq_s32(vmmlaq_s32(z, A0, B0), A0b, B0b);
-            const int32x4_t p01 = vmmlaq_s32(vmmlaq_s32(z, A0, B1), A0b, B1b);
-            const int32x4_t p10 = vmmlaq_s32(vmmlaq_s32(z, A1, B0), A1b, B0b);
-            const int32x4_t p11 = vmmlaq_s32(vmmlaq_s32(z, A1, B1), A1b, B1b);
-            const int32x4_t s0 = vld1q_s32(P->sc[i * 16 + s][0]), s1 = vld1q_s32(P->sc[i * 16 + s][1]);
+        for (int o = 0; o < QK_K; o += per) {
+            int32x4_t p00 = z, p01 = z, p10 = z, p11 = z;
+            for (int k = o; k < o + per; k += 8) {
+                const int8x16_t A0 = vld1q_s8(qa + 2 * k), A1 = vld1q_s8(qb + 2 * k);
+                const int8x16_t B0 = PAIR(a0 + k, a1 + k), B1 = PAIR(a2 + k, a3 + k);
+                p00 = vmmlaq_s32(p00, A0, B0);
+                p01 = vmmlaq_s32(p01, A0, B1);
+                p10 = vmmlaq_s32(p10, A1, B0);
+                p11 = vmmlaq_s32(p11, A1, B1);
+            }
+            const int32x4_t s0 = vld1q_s32(P->sc[i * 16 + o / 16][0]), s1 = vld1q_s32(P->sc[i * 16 + o / 16][1]);
             acc[0] = vmlaq_s32(acc[0], p00, s0);
             acc[1] = vmlaq_s32(acc[1], p01, s0);
             acc[2] = vmlaq_s32(acc[2], p10, s1);
@@ -846,6 +862,11 @@ static void gemm_tile_k(const gemm_panel *P, const block_q8_K *const *a, int64_t
         }
 }
 
+static void gemm_tile_k(const gemm_panel *P, const block_q8_K *const *a, int64_t nb, float out[4][4]) {
+    if (P->sc32) tile_k_body(P, a, nb, out, 32);
+    else tile_k_body(P, a, nb, out, 16);
+}
+
 // 4 decoded rows x 4 tokens with Q8_0 activations (blocks of 32): out[t][r]
 static void gemm_tile_0(const gemm_panel *P, const block_q8_0 *const *a, int64_t nb, float out[4][4]) {
     float32x4_t f[4] = {vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0)};
@@ -884,6 +905,119 @@ static void gemm_tile_0(const gemm_panel *P, const block_q8_0 *const *a, int64_t
         }
 }
 
+// out[t][r] from the float accumulators of a tile, f[rowpair * ntp + tokpair] = [t0r0, t1r0, t0r1, t1r1]
+static inline void tile_store(const float32x4_t *f, int ntp, float (*out)[4]) {
+    for (int rp = 0; rp < 2; rp++)
+        for (int tp = 0; tp < ntp; tp++) {
+            float v[4];
+            vst1q_f32(v, f[rp * ntp + tp]);
+            out[2 * tp][2 * rp] = v[0];
+            out[2 * tp + 1][2 * rp] = v[1];
+            out[2 * tp][2 * rp + 1] = v[2];
+            out[2 * tp + 1][2 * rp + 1] = v[3];
+        }
+}
+
+// 4 decoded rows x 8 tokens with Q8_K activations: every weight operand loaded feeds 8 SMMLA instead of 4
+static inline __attribute__((always_inline)) void tile_k8_body(const gemm_panel *P, const block_q8_K *const *a,
+                                                               int64_t nb, float out[8][4], const int per) {
+    const int32x4_t z = vdupq_n_s32(0);
+    float32x4_t f[8], mt[8];
+    for (int k = 0; k < 8; k++) f[k] = mt[k] = vdupq_n_f32(0);
+    for (int64_t i = 0; i < nb; i++) {
+        int32x4_t acc[8] = {z, z, z, z, z, z, z, z};
+        const int8_t *qa = P->qp[0] + 2 * i * QK_K, *qb = P->qp[1] + 2 * i * QK_K;
+        const int8_t *at[8];
+        for (int k = 0; k < 8; k++) at[k] = a[k][i].qs;
+        for (int o = 0; o < QK_K; o += per) {
+            int32x4_t p[8] = {z, z, z, z, z, z, z, z};
+            for (int k = o; k < o + per; k += 8) {
+                const int8x16_t A0 = vld1q_s8(qa + 2 * k), A1 = vld1q_s8(qb + 2 * k);
+                for (int tp = 0; tp < 4; tp++) {
+                    const int8x16_t B = PAIR(at[2 * tp] + k, at[2 * tp + 1] + k);
+                    p[tp] = vmmlaq_s32(p[tp], A0, B);
+                    p[4 + tp] = vmmlaq_s32(p[4 + tp], A1, B);
+                }
+            }
+            const int32x4_t s0 = vld1q_s32(P->sc[i * 16 + o / 16][0]), s1 = vld1q_s32(P->sc[i * 16 + o / 16][1]);
+            for (int tp = 0; tp < 4; tp++) {
+                acc[tp] = vmlaq_s32(acc[tp], p[tp], s0);
+                acc[4 + tp] = vmlaq_s32(acc[4 + tp], p[4 + tp], s1);
+            }
+        }
+        const float32x4_t d0 = vld1q_f32(P->d[i][0]), d1 = vld1q_f32(P->d[i][1]);
+        float da[8];
+        for (int k = 0; k < 8; k++) da[k] = a[k][i].d;
+        for (int tp = 0; tp < 4; tp++) {
+            const float dp_[4] = {da[2 * tp], da[2 * tp + 1], da[2 * tp], da[2 * tp + 1]};
+            const float32x4_t dp = vld1q_f32(dp_);
+            f[tp] = vfmaq_f32(f[tp], vcvtq_f32_s32(acc[tp]), vmulq_f32(d0, dp));
+            f[4 + tp] = vfmaq_f32(f[4 + tp], vcvtq_f32_s32(acc[4 + tp]), vmulq_f32(d1, dp));
+        }
+        if (P->has_mins) {
+            const float (*mn)[4] = P->mins + i * 8;
+            for (int t = 0; t < 8; t++) {
+                const int16x8_t bs = vpaddq_s16(vld1q_s16(a[t][i].bsums), vld1q_s16(a[t][i].bsums + 8));
+                const float32x4_t lo = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(bs))), da[t]);
+                const float32x4_t hi = vmulq_n_f32(vcvtq_f32_s32(vmovl_high_s16(bs)), da[t]);
+                mt[t] = vfmaq_laneq_f32(mt[t], vld1q_f32(mn[0]), lo, 0);
+                mt[t] = vfmaq_laneq_f32(mt[t], vld1q_f32(mn[1]), lo, 1);
+                mt[t] = vfmaq_laneq_f32(mt[t], vld1q_f32(mn[2]), lo, 2);
+                mt[t] = vfmaq_laneq_f32(mt[t], vld1q_f32(mn[3]), lo, 3);
+                mt[t] = vfmaq_laneq_f32(mt[t], vld1q_f32(mn[4]), hi, 0);
+                mt[t] = vfmaq_laneq_f32(mt[t], vld1q_f32(mn[5]), hi, 1);
+                mt[t] = vfmaq_laneq_f32(mt[t], vld1q_f32(mn[6]), hi, 2);
+                mt[t] = vfmaq_laneq_f32(mt[t], vld1q_f32(mn[7]), hi, 3);
+            }
+        }
+    }
+    tile_store(f, 4, out);
+    if (P->has_mins)
+        for (int t = 0; t < 8; t++) {
+            float m[4];
+            vst1q_f32(m, mt[t]);
+            for (int r = 0; r < 4; r++) out[t][r] -= m[r];
+        }
+}
+
+static void gemm_tile_k8(const gemm_panel *P, const block_q8_K *const *a, int64_t nb, float out[8][4]) {
+    if (P->sc32) tile_k8_body(P, a, nb, out, 32);
+    else tile_k8_body(P, a, nb, out, 16);
+}
+
+// 4 decoded rows x 8 tokens with Q8_0 activations
+static void gemm_tile_08(const gemm_panel *P, const block_q8_0 *const *a, int64_t nb, float out[8][4]) {
+    const int32x4_t z = vdupq_n_s32(0);
+    float32x4_t f[8];
+    for (int k = 0; k < 8; k++) f[k] = vdupq_n_f32(0);
+    for (int64_t i = 0; i < nb; i++) {
+        const int8_t *qa = P->qp[0] + 2 * i * QK8_0, *qb = P->qp[1] + 2 * i * QK8_0;
+        const int8_t *at[8];
+        for (int k = 0; k < 8; k++) at[k] = a[k][i].qs;
+        int32x4_t p[8] = {z, z, z, z, z, z, z, z};
+        for (int o = 0; o < QK8_0; o += 8) {
+            const int8x16_t A0 = vld1q_s8(qa + 2 * o), A1 = vld1q_s8(qb + 2 * o);
+            for (int tp = 0; tp < 4; tp++) {
+                const int8x16_t B = PAIR(at[2 * tp] + o, at[2 * tp + 1] + o);
+                p[tp] = vmmlaq_s32(p[tp], A0, B);
+                p[4 + tp] = vmmlaq_s32(p[4 + tp], A1, B);
+            }
+        }
+        const float32x4_t d0 = vld1q_f32(P->d[i][0]), d1 = vld1q_f32(P->d[i][1]);
+        for (int tp = 0; tp < 4; tp++) {
+            const float x0 = fp16_to_f32(a[2 * tp][i].d), x1 = fp16_to_f32(a[2 * tp + 1][i].d);
+            const float dp_[4] = {x0, x1, x0, x1};
+            const float32x4_t dp = vld1q_f32(dp_);
+            f[tp] = vfmaq_f32(f[tp], vcvtq_f32_s32(p[tp]), vmulq_f32(d0, dp));
+            f[4 + tp] = vfmaq_f32(f[4 + tp], vcvtq_f32_s32(p[4 + tp]), vmulq_f32(d1, dp));
+        }
+    }
+    tile_store(f, 4, out);
+}
+
+static int g_tile8 = 1;  // the 4 x 8 tiles (0: 4 x 4 only, for A/B tests)
+void kernel_set_tile8(int on) { g_tile8 = on; }
+
 // rows [r0, r1) of item `it` against its nt tokens; acts[t] are the token rows of activations. Returns the first row
 // not done (rows past the last multiple of 4, or all of them for types without a GEMM path).
 static int64_t gemm_rows(const mv_item *it, const uint8_t *const *acts, int nt, int form, int64_t r0, int64_t r1) {
@@ -900,9 +1034,18 @@ static int64_t gemm_rows(const mv_item *it, const uint8_t *const *acts, int nt, 
     for (; r + 4 <= r1; r += 4) {
         for (int k = 0; k < 4; k++)
             if (!panel_decode(P, k, w->type, w->data + (size_t)(r + k) * w->row_bytes, nc)) return r;
-        for (int p = 0; p < 2; p++)
-            for (int64_t j = 0; j < nc; j += 8) vst1q_s8(P->qp[p] + 2 * j, PAIR(P->q[2 * p] + j, P->q[2 * p + 1] + j));
-        for (int t = 0; t < nt; t += 4) {
+        if (g_gemm == 2) continue;  // timing of the panel decoding alone (--gemm-bench)
+        int t = 0;
+        if (g_tile8)
+            for (; nt - t > 4; t += 8) {  // 5 to 7 tokens left: one 8-token tile with repeats beats two 4-token tiles
+                const uint8_t *a8[8];
+                for (int k = 0; k < 8; k++) a8[k] = acts[t + k < nt ? t + k : nt - 1];
+                float out[8][4];
+                if (form == ACT_Q8_K) gemm_tile_k8(P, (const block_q8_K *const *)a8, nb, out);
+                else gemm_tile_08(P, (const block_q8_0 *const *)a8, nb, out);
+                for (int k = 0; k < 8 && t + k < nt; k++) memcpy(it->y + (t + k) * ldy + r, out[k], sizeof(float) * 4);
+            }
+        for (; t < nt; t += 4) {
             const uint8_t *a4[4];
             for (int k = 0; k < 4; k++) a4[k] = acts[t + k < nt ? t + k : nt - 1];  // the last tile repeats a token
             float out[4][4];

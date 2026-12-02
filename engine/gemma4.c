@@ -2,6 +2,8 @@
 
 #include <arm_neon.h>
 #include <stdatomic.h>
+#include <limits.h>
+#include <stdio.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +13,7 @@
 #include "quants.h"
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <psapi.h>
 
 // ---------------------------------------------------------------------------------------------------------------
 // loading
@@ -200,8 +203,19 @@ static void dump(model *m, const char *name, int il, const float *d, int64_t ne0
 // sliding-window layers), stored in the cache at slot p % ring. The sliding-window ring is longer than the window by
 // the largest batch, so that writing a batch of tokens never evicts a position an earlier token of the batch needs.
 
+// the K and V rows of all KV heads of one position into cache slot `slot` (layout [n_kv][kv_len][head_dim])
+static void kv_write(const layer *L, int slot, const float *k, const float *v) {
+    const int hd = L->head_dim;
+    for (int h = 0; h < L->n_kv; h++) {
+        const size_t off = ((size_t)h * L->kv_len + slot) * hd;
+        f32_to_f16_row(L->k_cache + off, k + (size_t)h * hd, hd);
+        f32_to_f16_row(L->v_cache + off, v + (size_t)h * hd, hd);
+    }
+}
+
 #define ATT_MAX_TASKS 128
 #define ATT_MAX_GROUP 16
+#define ATT_VCHUNK 64  // positions per chunk of the weighted sum of the values
 
 static float att_o[ATT_MAX_TASKS][ATT_MAX_GROUP][512];
 static float att_m[ATT_MAX_TASKS][ATT_MAX_GROUP], att_l[ATT_MAX_TASKS][ATT_MAX_GROUP];
@@ -260,8 +274,9 @@ static inline __attribute__((always_inline)) void att_values(const uint16_t *v, 
 // [group][hd]): o[g][0 .. hd) = sum of exp(s - m[g]) * v, l[g] = sum of exp(s - m[g]). s: scratch of group * (nt + 4).
 static void attn_block(const layer *L, const float *q, int hk, int group, int lo, int t0, int nt, float *s,
                        float (*o)[512], float *m, float *l) {
-    const int hd = L->head_dim, n_kv = L->n_kv, R = L->kv_len, ld = nt + 4;
-    const size_t stride = (size_t)n_kv * hd;  // between consecutive cache rows of one KV head
+    const int hd = L->head_dim, R = L->kv_len, ld = nt + 4;
+    const size_t stride = (size_t)hd;  // between consecutive cache rows of one KV head
+    const uint16_t *kh = L->k_cache + (size_t)hk * R * hd, *vh = L->v_cache + (size_t)hk * R * hd;
     // the block's slots, in at most two contiguous runs when it wraps around the ring
     int run_off[2], run_slot[2], run_len[2], nr = 1;
     run_off[0] = 0;
@@ -270,7 +285,7 @@ static void attn_block(const layer *L, const float *q, int hk, int group, int lo
     if (run_len[0] < nt) run_off[1] = run_len[0], run_slot[1] = 0, run_len[1] = nt - run_len[0], nr = 2;
     // scores (attention scale is 1: q_norm and k_norm take its place)
     for (int r = 0; r < nr; r++) {
-        const uint16_t *k = L->k_cache + (size_t)run_slot[r] * stride + (size_t)hk * hd;
+        const uint16_t *k = kh + (size_t)run_slot[r] * stride;
         float *sr = s + run_off[r];
         const int n = run_len[r];
         int t = 0;
@@ -293,15 +308,21 @@ static void attn_block(const layer *L, const float *q, int hk, int group, int lo
         m[g] = mx;
         l[g] = (float)sum;
     }
-    // weighted sum of the values
+    // weighted sum of the values, by chunks of positions small enough to stay in cache while the column slices of
+    // the output pass over them (one pass over a whole long block per slice would read it from memory each time)
     for (int r = 0; r < nr; r++) {
-        const uint16_t *v = L->v_cache + (size_t)run_slot[r] * stride + (size_t)hk * hd;
+        const uint16_t *v = vh + (size_t)run_slot[r] * stride;
         const float *sr = s + run_off[r];
         const int n = run_len[r];
-        if (group == 2) {
-            for (int c0 = 0; c0 < hd; c0 += 32) att_values(v, stride, n, sr, ld, 2, 32, c0, o[0], r);
-        } else if (group == 8) {
-            for (int c0 = 0; c0 < hd; c0 += 8) att_values(v, stride, n, sr, ld, 8, 8, c0, o[0], r);
+        if (group == 2 || group == 8) {
+            for (int p0 = 0; p0 < n; p0 += ATT_VCHUNK) {
+                const int np = n - p0 < ATT_VCHUNK ? n - p0 : ATT_VCHUNK, acc = r > 0 || p0 > 0;
+                const uint16_t *vc = v + (size_t)p0 * stride;
+                if (group == 2)
+                    for (int c0 = 0; c0 < hd; c0 += 32) att_values(vc, stride, np, sr + p0, ld, 2, 32, c0, o[0], acc);
+                else
+                    for (int c0 = 0; c0 < hd; c0 += 8) att_values(vc, stride, np, sr + p0, ld, 8, 8, c0, o[0], acc);
+            }
         } else {
             if (r == 0)
                 for (int g = 0; g < group; g++) memset(o[g], 0, sizeof(float) * hd);
@@ -367,13 +388,159 @@ static void attn_batch_worker(void *arg, int ith, int nth) {
     }
 }
 
+// Tiled batch attention (prompt prefill): a task is one KV head and a tile of consecutive tokens, ATT_TILE_ROWS query
+// rows in all (tokens x the query heads sharing the KV head). The cache rows the tile sees are read once per block of
+// ATT_KBLK positions for all of its rows, instead of once per token, with an online softmax across blocks. Per-token
+// results match attn_batch_worker up to the order of the float sums.
+#define ATT_TILE_ROWS 32
+#define ATT_KBLK 64
+
+typedef struct {
+    const layer *L;
+    const float *q;
+    float *out;
+    int n, nh, pos0, tile_tokens, n_tiles;
+    _Alignas(64) atomic_int next;
+} attn_tile_job;
+
+typedef struct {
+    float q[ATT_TILE_ROWS][512];  // f16-rounded query rows
+    float o[ATT_TILE_ROWS][512];  // unnormalized outputs
+    float s[ATT_TILE_ROWS][ATT_KBLK];
+    float m[ATT_TILE_ROWS], l[ATT_TILE_ROWS];
+    int lo[ATT_TILE_ROWS], hi[ATT_TILE_ROWS];  // positions each row sees
+} attn_tile_buf;
+
+static _Thread_local attn_tile_buf *att_tb;
+
+// scores of 4 query rows against 4 cache rows (f16): s[r][j] = q_r . k_j
+static inline void tile_scores_4x4(const float (*q)[512], const uint16_t *const *k, int hd, float (*s)[ATT_KBLK],
+                                   int j0) {
+    float32x4_t acc[4][4];
+    for (int a = 0; a < 4; a++)
+        for (int b = 0; b < 4; b++) acc[a][b] = vdupq_n_f32(0);
+    for (int i = 0; i < hd; i += 4) {
+        float32x4_t kv[4], qv[4];
+        for (int b = 0; b < 4; b++) kv[b] = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(k[b] + i)));
+        for (int a = 0; a < 4; a++) qv[a] = vld1q_f32(q[a] + i);
+        for (int a = 0; a < 4; a++)
+            for (int b = 0; b < 4; b++) acc[a][b] = vfmaq_f32(acc[a][b], qv[a], kv[b]);
+    }
+    for (int a = 0; a < 4; a++)
+        for (int b = 0; b < 4; b++) s[a][j0 + b] = vaddvq_f32(acc[a][b]);
+}
+
+// o[r][c0 .. c0 + 16) += sum over j of p[r][j] * v_j[c0 .. c0 + 16), 4 rows
+static inline void tile_values_4x16(float (*o)[512], const uint16_t *const *v, int nk, const float (*p)[ATT_KBLK],
+                                    int c0) {
+    float32x4_t acc[4][4];
+    for (int a = 0; a < 4; a++)
+        for (int c = 0; c < 4; c++) acc[a][c] = vld1q_f32(o[a] + c0 + 4 * c);
+    for (int j = 0; j < nk; j++) {
+        const float16x8_t h0 = vreinterpretq_f16_u16(vld1q_u16(v[j] + c0));
+        const float16x8_t h1 = vreinterpretq_f16_u16(vld1q_u16(v[j] + c0 + 8));
+        const float32x4_t v0 = vcvt_f32_f16(vget_low_f16(h0)), v1 = vcvt_high_f32_f16(h0);
+        const float32x4_t v2 = vcvt_f32_f16(vget_low_f16(h1)), v3 = vcvt_high_f32_f16(h1);
+        for (int a = 0; a < 4; a++) {
+            const float w = p[a][j];
+            acc[a][0] = vfmaq_n_f32(acc[a][0], v0, w);
+            acc[a][1] = vfmaq_n_f32(acc[a][1], v1, w);
+            acc[a][2] = vfmaq_n_f32(acc[a][2], v2, w);
+            acc[a][3] = vfmaq_n_f32(acc[a][3], v3, w);
+        }
+    }
+    for (int a = 0; a < 4; a++)
+        for (int c = 0; c < 4; c++) vst1q_f32(o[a] + c0 + 4 * c, acc[a][c]);
+}
+
+static void attn_tile_worker(void *arg, int ith, int nth) {
+    (void)ith, (void)nth;
+    attn_tile_job *j = arg;
+    const layer *L = j->L;
+    const int hd = L->head_dim, n_kv = L->n_kv, group = j->nh / n_kv, R_ring = L->kv_len;
+    if (!att_tb) {
+        att_tb = (attn_tile_buf *)_aligned_malloc(sizeof(attn_tile_buf), 64);
+        if (!att_tb) abort();
+    }
+    attn_tile_buf *B = att_tb;
+    for (;;) {
+        const int task = atomic_fetch_add_explicit(&j->next, 1, memory_order_relaxed);
+        if (task >= j->n_tiles * n_kv) return;
+        // the last tiles see the most positions: hand them out first
+        const int tile = j->n_tiles - 1 - task / n_kv, hk = task % n_kv;
+        const int t0 = tile * j->tile_tokens;
+        const int nt = j->n - t0 < j->tile_tokens ? j->n - t0 : j->tile_tokens;
+        const int R = nt * group, Rp = (R + 3) & ~3;  // rows, padded to 4 with copies of the last one
+        int kmin = INT32_MAX, kmax = 0;
+        for (int r = 0; r < Rp; r++) {
+            const int rr = r < R ? r : R - 1, t = t0 + rr / group, g = rr % group, pos = j->pos0 + t;
+            const float *src = j->q + ((size_t)t * j->nh + (size_t)hk * group + g) * hd;
+            for (int i = 0; i < hd; i++) B->q[r][i] = (float)(__fp16)src[i];
+            B->lo[r] = L->swa && pos - L->window + 1 > 0 ? pos - L->window + 1 : 0;
+            B->hi[r] = pos;
+            B->m[r] = -INFINITY, B->l[r] = 0;
+            memset(B->o[r], 0, sizeof(float) * hd);
+            kmin = B->lo[r] < kmin ? B->lo[r] : kmin;
+            kmax = pos > kmax ? pos : kmax;
+        }
+        for (int kb = kmin; kb <= kmax; kb += ATT_KBLK) {
+            const int nk = kmax - kb + 1 < ATT_KBLK ? kmax - kb + 1 : ATT_KBLK, nkp = (nk + 3) & ~3;
+            const uint16_t *kp[ATT_KBLK], *vp[ATT_KBLK];
+            for (int jj = 0; jj < nkp; jj++) {
+                const size_t off = ((size_t)hk * R_ring + (size_t)((kb + (jj < nk ? jj : nk - 1)) % R_ring)) * hd;
+                kp[jj] = L->k_cache + off, vp[jj] = L->v_cache + off;
+            }
+            for (int r0 = 0; r0 < Rp; r0 += 4)
+                for (int j0 = 0; j0 < nkp; j0 += 4)
+                    tile_scores_4x4((const float (*)[512])B->q[r0], kp + j0, hd, B->s + r0, j0);
+            // online softmax: masked positions get weight 0, the running outputs are rescaled to the new maximum
+            for (int r = 0; r < Rp; r++) {
+                float *s = B->s[r], mx = -INFINITY;
+                const int a = B->lo[r] - kb, b = B->hi[r] - kb;  // visible: a <= jj <= b
+                for (int jj = 0; jj < nk; jj++)
+                    if (jj >= a && jj <= b && s[jj] > mx) mx = s[jj];
+                if (mx == -INFINITY) {
+                    for (int jj = 0; jj < nk; jj++) s[jj] = 0;
+                    continue;
+                }
+                const float mnew = mx > B->m[r] ? mx : B->m[r];
+                const float sc = expf(B->m[r] - mnew);
+                float sum = 0;
+                for (int jj = 0; jj < nk; jj++) sum += (s[jj] = jj >= a && jj <= b ? expf(s[jj] - mnew) : 0.f);
+                if (sc != 1.0f) vec_scale(B->o[r], sc, hd);
+                B->l[r] = B->l[r] * sc + sum;
+                B->m[r] = mnew;
+            }
+            for (int r0 = 0; r0 < Rp; r0 += 4)
+                for (int c0 = 0; c0 < hd; c0 += 16)
+                    tile_values_4x16(B->o + r0, vp, nk, (const float (*)[ATT_KBLK])B->s + r0, c0);
+        }
+        for (int r = 0; r < R; r++) {
+            const int t = t0 + r / group, g = r % group;
+            float *dst = j->out + ((size_t)t * j->nh + (size_t)hk * group + g) * hd;
+            const float inv = 1.0f / B->l[r];
+            for (int c = 0; c < hd; c++) dst[c] = B->o[r][c] * inv;
+        }
+    }
+}
+
+static int g_att_tiled = 1;
+void model_set_tiled_attention(int on) { g_att_tiled = on; }
+
 static void prof_add(int k);
 
 // q: [nh][hd] against the cached positions lo .. hi; out: [nh][hd]
 void model_attention(const layer *L, int nh, int lo, int hi, const float *q, float *out) {
     const int hd = L->head_dim, n_kv = L->n_kv, group = nh / n_kv, n_pos = hi - lo + 1;
-    // enough tasks to keep every thread busy, blocks of at least 64 slots
-    int n_blocks = (2 * pool_size() + n_kv - 1) / n_kv;
+    // enough tasks to keep every thread busy (a multiple of the thread count when one is near, since the tasks are
+    // dealt out round robin), blocks of at least 64 slots
+    const int P = pool_size();
+    int n_blocks = (2 * P + n_kv - 1) / n_kv;
+    for (int nb = n_blocks; nb < n_blocks + P && nb * n_kv <= ATT_MAX_TASKS; nb++)
+        if (nb * n_kv % P == 0) {
+            n_blocks = nb;
+            break;
+        }
     if (n_blocks > (n_pos + 63) / 64) n_blocks = (n_pos + 63) / 64;
     if (n_blocks < 1) n_blocks = 1;
     if (n_blocks * n_kv > ATT_MAX_TASKS) n_blocks = ATT_MAX_TASKS / n_kv;
@@ -411,11 +578,21 @@ static void attention(model *m, const layer *L, int pos, const float *q, float *
 // profiling: time per phase of the forward pass, accumulated over calls
 
 static double prof_acc[16];
+static uint64_t prof_faults[16], prof_last_faults;
 static LARGE_INTEGER prof_last, prof_freq;
+static int prof_count_faults;
+
+void model_profile_faults(int on) { prof_count_faults = on; }
+
+static uint64_t page_faults(void) {
+    PROCESS_MEMORY_COUNTERS pmc;
+    return GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc) ? pmc.PageFaultCount : 0;
+}
 
 static void prof_mark(void) {
     if (!prof_freq.QuadPart) QueryPerformanceFrequency(&prof_freq);
     QueryPerformanceCounter(&prof_last);
+    if (prof_count_faults) prof_last_faults = page_faults();
 }
 
 static void prof_add(int k) {
@@ -423,6 +600,11 @@ static void prof_add(int k) {
     QueryPerformanceCounter(&t);
     prof_acc[k] += (double)(t.QuadPart - prof_last.QuadPart) / (double)prof_freq.QuadPart;
     prof_last = t;
+    if (prof_count_faults) {
+        const uint64_t f = page_faults();
+        prof_faults[k] += f - prof_last_faults;
+        prof_last_faults = f;
+    }
 }
 #define PROF(k) prof_add(k)
 
@@ -435,11 +617,19 @@ void model_profile_print(int n_tokens) {
     fprintf(stderr, "profile over %d tokens (%.2f ms per token):\n", n_tokens, total * 1e3 / n_tokens);
     for (int k = 0; k < 16; k++)
         if (prof_acc[k] > 0)
-            fprintf(stderr, "  %-32s %7.2f ms  %5.1f%%\n", names[k], prof_acc[k] * 1e3 / n_tokens,
-                    100 * prof_acc[k] / total);
+            fprintf(stderr, "  %-32s %7.2f ms  %5.1f%%  %8.1f page faults\n", names[k], prof_acc[k] * 1e3 / n_tokens,
+                    100 * prof_acc[k] / total, (double)prof_faults[k] / n_tokens);
+    double prep, idle, mv;
+    matvec_stats_get(&prep, &idle, &mv);
+    if (mv > 0)
+        fprintf(stderr, "  matvec: %.2f ms per token, of which quantizing %.2f, threads waiting for the last %.2f\n",
+                mv * 1e3 / n_tokens, prep * 1e3 / n_tokens, idle * 1e3 / n_tokens);
 }
 
-void model_profile_reset(void) { memset(prof_acc, 0, sizeof prof_acc); }
+void model_profile_reset(void) {
+    memset(prof_acc, 0, sizeof prof_acc);
+    memset(prof_faults, 0, sizeof prof_faults);
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // forward
@@ -500,8 +690,7 @@ const float *model_forward(model *m, int token, int pos) {
         dump(m, "Kcur_pos", il, m->k, hd, nkv);
 
         const int slot = pos % L->kv_len;
-        f32_to_f16_row(L->k_cache + (size_t)slot * nkv * hd, m->k, nkv * hd);
-        f32_to_f16_row(L->v_cache + (size_t)slot * nkv * hd, m->v, nkv * hd);
+        kv_write(L, slot, m->k, m->v);
         attention(m, L, pos, m->q, m->att);  // adds its own phases
         dump(m, "kqv_out", il, m->att, (int64_t)hd * nh, 1);
         {
@@ -707,8 +896,7 @@ static void st_qk(const batch_ctx *c, int t) {
     rope_neox(q, nh, hd, c->pos0 + t, base, ff);
     rope_neox(k, nkv, hd, c->pos0 + t, base, ff);
     const int slot = (c->pos0 + t) % L->kv_len;
-    f32_to_f16_row(L->k_cache + (size_t)slot * HKl, k, HKl);
-    f32_to_f16_row(L->v_cache + (size_t)slot * HKl, v, HKl);
+    kv_write(L, slot, k, v);
 }
 
 static void st_post_attn(const batch_ctx *c, int t) {
@@ -814,6 +1002,31 @@ const float *model_forward_batch(model *m, const int *tokens, int n, int pos0, i
         PROF(1);
         if (n < 5) {  // as in model_forward (MTP verification must match it exactly)
             for (int t = 0; t < n; t++) attention(m, L, pos0 + t, b->q + (size_t)t * HQl, b->att + (size_t)t * HQl);
+        } else if (g_att_tiled) {
+            static attn_tile_job tj;
+            const int group = nh / L->n_kv;
+            tj.L = L, tj.q = b->q, tj.out = b->att, tj.n = n, tj.nh = nh, tj.pos0 = pos0;
+            tj.tile_tokens = ATT_TILE_ROWS / group > 0 ? ATT_TILE_ROWS / group : 1;
+            tj.n_tiles = (n + tj.tile_tokens - 1) / tj.tile_tokens;
+            atomic_store_explicit(&tj.next, 0, memory_order_relaxed);
+            pool_run(attn_tile_worker, &tj);
+            if (g_att_tiled == 2) {  // check against one token at a time
+                static attn_batch_job aj;
+                static float *ref;
+                const size_t sz = (size_t)n * nh * hd;
+                ref = (float *)realloc(ref, sizeof(float) * sz);
+                aj.L = L, aj.q = b->q, aj.out = ref, aj.n = n, aj.nh = nh, aj.pos0 = pos0;
+                atomic_store_explicit(&aj.next, 0, memory_order_relaxed);
+                pool_run(attn_batch_worker, &aj);
+                double md = 0, my = 0;
+                for (size_t i = 0; i < sz; i++) {
+                    const double d = fabs((double)ref[i] - b->att[i]);
+                    md = d > md ? d : md;
+                    my = fabs(ref[i]) > my ? fabs(ref[i]) : my;
+                }
+                fprintf(stderr, "attention check layer %d pos0 %d n %d: max |diff| %.3g, max |y| %.3g\n", il, pos0, n, md, my);
+            }
+            PROF(2);
         } else {
             static attn_batch_job aj;
             aj.L = L, aj.q = b->q, aj.out = b->att, aj.n = n, aj.nh = nh, aj.pos0 = pos0;

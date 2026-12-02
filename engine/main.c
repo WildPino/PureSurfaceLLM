@@ -19,8 +19,13 @@
 // --ids-out f writes the generated token ids of the last repetition, one per line.
 // --ab-batch B2: the odd repetitions feed the prompt in batches of B2 instead of --batch (prefill A/B in one process).
 // --no-gemm keeps the row kernels for batches of 5 tokens or more (the SMMLA GEMM is the default there).
+// --no-tile8 keeps the GEMM on 4-token tiles (A/B tests of the 8-token tiles).
+// --ab-tile8: the odd repetitions use the 4-token GEMM tiles (A/B in one process).
+// --att-check runs the batched prefill attention both by tiles and one token at a time and prints the difference.
+// --ab-att: the odd repetitions run the prefill attention one token at a time instead of by tiles of tokens.
 // --text prints only the generated text (statistics go to stderr).
 // --bench measures the kernel throughput per weight type instead.
+// --att-bench times the one-token attention on a sliding-window and a global layer at several cache depths (use --ctx).
 // --ref uses the reference (dequantize + float) row kernels instead of the NEON ones.
 #include <math.h>
 #include <stdio.h>
@@ -169,7 +174,7 @@ static int on_logits(model *m, int p, int in, const float *logits, double dt, in
 int main(int argc, char **argv) {
     const char *path = NULL, *tokens = NULL, *dump_path = NULL, *mtp_path = NULL, *vocab_path = NULL, *ids_out = NULL;
     int n_gen = 0, threads = 10, ctx = 4096, ref = 0, quiet = 0, bench = 0, text = 0, n_done = 0, lock = 0, prefetch = 0, profile = 0,
-        warm = 0, reps = 1, batch = 0, batch_check = 0, n_draft = 3, mtp_log = 0, verify_bench = 0, ab = 0, draft_n = 0, ab_batch = 0;
+        warm = 0, reps = 1, batch = 0, batch_check = 0, n_draft = 3, mtp_log = 0, verify_bench = 0, ab = 0, draft_n = 0, ab_batch = 0, ab_tile8 = 0, ab_att = 0;
     float p_min = 0.85f;  // P3.2: K = 3, P = 0.85 is the fastest setting measured
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -198,11 +203,14 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--text")) text = 1;
         else if (!strcmp(a, "--lock")) lock = 1;
         else if (!strcmp(a, "--prefetch")) prefetch = 1;
-        else if (!strcmp(a, "--profile")) profile = 1;
+        else if (!strcmp(a, "--profile")) profile = 1, matvec_stats(1), model_profile_faults(1);
         else if (!strcmp(a, "--warm")) warm = 1;
         else if (!strcmp(a, "-r")) reps = atoi(v), i++;
         else if (!strcmp(a, "--batch")) batch = atoi(v), i++;
         else if (!strcmp(a, "--ab-batch")) ab_batch = atoi(v), i++;
+        else if (!strcmp(a, "--ab-tile8")) ab_tile8 = 1;
+        else if (!strcmp(a, "--ab-att")) ab_att = 1;
+        else if (!strcmp(a, "--att-check")) model_set_tiled_attention(2);
         else if (!strcmp(a, "--mtp")) mtp_path = v, i++;
         else if (!strcmp(a, "--draft")) n_draft = atoi(v), i++;
         else if (!strcmp(a, "--p-min")) p_min = (float)atof(v), i++;
@@ -213,9 +221,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--draft-n")) draft_n = atoi(v), i++;
         else if (!strcmp(a, "--ids-out")) ids_out = v, i++;
         else if (!strcmp(a, "--no-gemm")) kernel_set_gemm(0);
+        else if (!strcmp(a, "--no-tile8")) kernel_set_tile8(0);
         else if (!strcmp(a, "--gemm-check")) bench = 2;
         else if (!strcmp(a, "--gemm-bench")) bench = 3;
         else if (!strcmp(a, "--peak-bench")) bench = 4;
+        else if (!strcmp(a, "--att-bench")) bench = 5;
         else if (!strcmp(a, "--batch-check")) batch = PSL_MAX_LOGITS, batch_check = 1;
         else {
             fprintf(stderr, "unknown argument %s\n", a);
@@ -290,6 +300,10 @@ int main(int argc, char **argv) {
         if (bench == 2) run_gemm_check(&m);
         else if (bench == 3) run_gemm_bench(&m);
         else if (bench == 4) run_peak_bench();
+        else if (bench == 5) {
+            run_att_bench(&m);
+            for (int d = 1024; d <= ctx; d *= 2) run_att_bench_all(&m, d);
+        }
         else run_kernel_bench(&m, 5);
         model_free(&m);
         pool_shutdown();
@@ -323,6 +337,8 @@ int main(int argc, char **argv) {
             // prompt tokens go in chunks of `batch`; --batch-check takes chunks of PSL_MAX_LOGITS with every logit
             int c = 1, all = 0;
             const int bsz = ab_batch && rep % 2 ? ab_batch : batch;  // --ab-batch: odd repetitions use the other size
+            if (ab_tile8) kernel_set_tile8(rep % 2 == 0);  // --ab-tile8: odd repetitions use the 4-token tiles
+            if (ab_att) model_set_tiled_attention(rep % 2 == 0);  // --ab-att: odd repetitions, one token at a time
             if (bsz > 1 && pos < n_prompt) {
                 c = n_prompt - pos < bsz ? n_prompt - pos : bsz;
                 if (c > ctx - pos) c = ctx - pos;

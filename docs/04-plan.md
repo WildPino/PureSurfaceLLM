@@ -84,13 +84,19 @@ thermal state. Awaiting sign-off.
 
 ## Phase 4 — Prefill and long context (days 15–23)
 
-- [ ] Prefill GEMM: A) CPU i8mm (SMMLA) and B) zero-copy Adreno OpenCL. Chosen with the G0 data.
-- [ ] Split-K attention for 32k, Q8 KV.
+- [x] Prefill GEMM: A) CPU i8mm (SMMLA) and B) zero-copy Adreno OpenCL. Chosen with the G0 data: A, ×3.08 llama.cpp
+      in the same thermal state (P4.1–P4.2).
+- [ ] Split-K attention for 32k, Q8 KV. Split-K decode attention and tiled prefill attention done (P4.3); Q8 KV and
+      one cache read per MTP verification batch to do.
 - [ ] **Prefix cache**: snapshots of KV + linear-attention state on disk/RAM, so system prompts and documents are never
       prefilled twice.
 
 **Gate G4**: prefill ≥ 2.5× the baseline; a 32k prompt with measured TTFT; decode at 32k ≥ 80% of decode at empty
 context.
+
+**Status 2026-12-02** ([bench/RESULTS.md](../bench/RESULTS.md), P4.1–P4.3): prefill met, ×3.08 stock llama.cpp in
+the same thermal state and ×2.73 the cool baseline number (212 vs 77.6 t/s). 32k TTFT and decode at 32k still to
+measure; the attention at 32k (~17 ms per token on f16 caches) is the cost to cut first.
 
 ## Phase 5 — Real use and wrap-up (days 22–28)
 

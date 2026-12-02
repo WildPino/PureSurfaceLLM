@@ -638,3 +638,93 @@ non-speculative (greedy) decoding.
 
 The thermal finding was not known when the gate was written. Proposed reading: compare in the same thermal state
 (P3.5), as the speeds of different thermal states differ by up to 2×. Awaiting sign-off.
+
+## Phase 4
+
+### P4.1 — Prefill GEMM: where the time goes, and two fixes (2026-12-02)
+
+Batches of 5 tokens or more run through an SMMLA GEMM (`engine/kernels.c`): 4 weight rows are decoded once into an
+int8 panel laid out as SMMLA operands, then multiplied with the batch's tokens 4 (or 8) at a time. Batches of up to 4
+tokens (MTP verification) keep the row kernels, so MTP output stays identical to plain decoding. `psl --gemm-check`
+compares the GEMM with the row kernels on every weight type: relative error ≤ 1e-6.
+
+Profile of a warm 512-token prefill (`--profile`, 10 threads, cool): 5.51 ms per token, of which activation
+quantization 0.19 ms and threads waiting for the slowest one 0.09 ms; the rest is GEMM. Two costs inside it:
+
+- **Integer scale multiplies.** Each 2 × 2 SMMLA result is multiplied by its sub-block scales (`MLA`), which
+  competes with SMMLA for the same pipe: 4 MLA per 8 SMMLA with 16-weight sub-blocks. Q5_K scales are per 32 weights
+  (the GEMM duplicated them per 16): with one MLA per 32 weights Q5_K went from ~797 to ~878 GMAC/s on 10 threads
+  (`--gemm-bench`, ffn_gate and wq, 128 tokens).
+- **Panel decoding.** Decoding alone (GEMM with the products skipped, `kernel_set_gemm(2)`) takes 20–26% of the time
+  of 4 experts × 32 tokens. Panels are now decoded straight into the SMMLA operand layout (no separate interleave
+  pass): IQ2_XS 0.168–0.197 → 0.138–0.153 ms for 4 experts.
+
+8-token tiles (every weight operand feeds 8 SMMLA instead of 4) show ±3% in the microbenchmark and nothing measurable
+in a real prefill (A/B in one process, `--ab-tile8`); they stay in, behind `--no-tile8`.
+
+Warm and fault-free, the 512-token prefill now runs at 219 t/s (4.56 ms per token).
+
+### P4.2 — Gate G4, prefill: against the llama.cpp baseline (2026-12-02)
+
+Baseline: stock llama.cpp `llama-bench -p 512 -n 0 -t 10 -dev none` on the same file, cool: 76.0, 81.5, 75.3 t/s
+(mean 77.6). `tools/g4_bench.py`: 6 rounds, each llama.cpp pp512 and psl on a 512-token prompt (the first 512 tokens of
+`ref/g2gen-seq.txt`), alternating which goes first, 60 s idle before each.
+
+The two engines read different files that do not both fit in RAM, and psl needs up to three passes over the prompt
+to page its weights back in (page faults per repetition: 2.2 M, 0.97 M, 0.14 M, 0). Earlier runs that kept those
+passes understated psl by up to 30% (`bench/raw/p4-g4-prefill.md`, runs A–C). The final run keeps only warm
+repetitions on both sides: llama.cpp 5 repetitions, last 3 kept; psl 5, last 2 kept.
+
+| Round | llama.cpp pp512 (t/s) | psl 512-token prompt (t/s) | psl / llama.cpp |
+|---:|---:|---:|---:|
+| 1 | 61.4 | 217.8 | ×3.55 |
+| 2 | 68.4 | 208.5 | ×3.05 |
+| 3 | 66.5 | 201.9 | ×3.04 |
+| 4 | 73.1 | 217.2 | ×2.97 |
+| 5 | 73.1 | 203.6 | ×2.79 |
+| 6 | 71.4 | 221.3 | ×3.10 |
+| | **68.9** | **211.7** | **×3.08** |
+
+**Prefill is ×3.08 llama.cpp in the same thermal state, and ×2.73 the cool baseline number (77.6 t/s).** llama.cpp
+itself loses ~10% between a cool machine and these rounds; psl, warm, holds 200–220 t/s.
+
+### P4.3 — Attention for long contexts (2026-12-02)
+
+Gemma 4 has 25 sliding-window layers (8 KV heads × 256, window 1024) and 5 global layers (2 KV heads × 512, the whole
+context). The one-token attention splits the cache into blocks across threads (flash-decoding) and merges the partial
+softmaxes. `psl --att-bench --ctx 32768` times it on filled caches: one layer alone (cache-resident), and one decode
+step over all 30 layers (each with its own cache, as in real decoding).
+
+Three fixes:
+
+- **The weighted sum of the values went over a whole block once per 8- or 32-column slice of the output.** Blocks of
+  long contexts do not fit in cache, so every slice re-read them from memory. It now goes by chunks of 64 positions.
+  One global layer at 32k: 13.1 → 3.8 ms.
+- **Cache layout `[position][KV head][dim]` → `[KV head][position][dim]`**, so each task reads contiguous memory
+  instead of 512 bytes every 4 KB (a TLB miss per row).
+- **Task count a multiple of the thread count** (tasks are dealt round robin): 40 tasks instead of 24 on
+  sliding-window layers.
+
+| One decode step, all 30 layers | Before | After |
+|---|---:|---:|
+| depth 1024: total (sliding-window layers) | 7.96 ms (7.34) | 4.33 ms (3.75) |
+| depth 4096: total (global layers) | 9.30 ms (2.38) | 5.62 ms (1.78) |
+| depth 32768: total (global layers) | 29.18 ms (21.71) | 17.27 ms (13.31) |
+
+Beyond depth 1024 every token pays the sliding-window layers (~4 ms, 210 MB of f16 cache read per token), and at 32k
+the global layers add ~13 ms (640 MB). Against a ~33 ms decode step at empty context, that is short of the gate's
+80%: the next step is an 8-bit cache, which halves those bytes.
+
+**Prefill attention by tiles.** In a prompt batch each token used to read its whole visible cache on its own. Now a
+task is one KV head and a tile of consecutive tokens (32 query rows: 16 tokens on sliding-window layers, 4 on global
+ones), reading each block of 64 cache rows once for all of them with an online softmax. `--att-check` runs both
+versions on the same inputs: largest difference 6.1e-5 on outputs up to 22, through the sliding-window ring wrapping
+around (3218-token prompt). On that prompt, attention went from 4.07–4.13 to 1.84–2.23 ms per token (A/B in one
+process, `--ab-att`).
+
+Checks after these changes: gate G2 sequence (722 positions, `--batch-check`) 98.3% top-1 agreement with llama.cpp FA
+(llama.cpp's own FA vs no-FA: 97.8%); MTP output identical to plain decoding over 200 tokens after the 3218-token
+prompt.
+
+At that depth MTP is slower than plain decoding (16.3 vs 17.3 t/s, hot): verification runs attention once per
+verified token, reading the cache each time. Next: one cache read for all the tokens of a verification batch.

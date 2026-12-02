@@ -17,6 +17,10 @@ typedef struct {
 void matvec_multi(const mv_item *items, int n);
 // Selects the row kernels: 0 = reference (dequantize + float dot), 1 = NEON with int8 activations.
 void matvec_set_mode(int mode);
+// --profile: time spent in matvec_multi quantizing activations, waiting for the slowest thread, and in total (seconds,
+// reset by each get)
+void matvec_stats(int on);
+void matvec_stats_get(double *prep, double *idle, double *total);
 
 float vec_dot_f32(const float *a, const float *b, int n);
 float vec_dot_f32_f16(const float *a, const uint16_t *b, int n);

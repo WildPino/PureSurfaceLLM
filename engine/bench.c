@@ -192,15 +192,28 @@ void run_gemm_bench(model *m) {
         float *x = (float *)malloc(sizeof(float) * w.ncols * nt), *y = (float *)malloc(sizeof(float) * w.nrows * nt);
         for (int64_t j = 0; j < w.ncols * nt; j++) x[j] = (float)((j * 7919 % 2003) - 1001) / 1001.0f;
         mv_item it = {&w, x, y, nt};
-        double best = 1e9;
+        double best[2] = {1e9, 1e9};
+        for (int r = 0; r < 40; r++) {  // 8-token and 4-token tiles alternated
+            kernel_set_tile8(r % 2 == 0);
+            const double t0 = now_s();
+            matvec_multi(&it, 1);
+            const double dt = now_s() - t0;
+            if (dt < best[r % 2]) best[r % 2] = dt;
+        }
+        kernel_set_tile8(1);
+        double bd = 1e9;  // the panel decoding alone (with the activation quantization and dispatch)
+        kernel_set_gemm(2);
         for (int r = 0; r < 20; r++) {
             const double t0 = now_s();
             matvec_multi(&it, 1);
             const double dt = now_s() - t0;
-            if (dt < best) best = dt;
+            if (dt < bd) bd = dt;
         }
-        printf("gemm %-28s %5lld x %5lld, %3d tokens: %7.3f ms  %6.1f GMAC/s\n", cases[k].name, (long long)w.nrows,
-               (long long)w.ncols, nt, best * 1e3, (double)w.nrows * w.ncols * nt / best / 1e9);
+        kernel_set_gemm(1);
+        const double macs = (double)w.nrows * w.ncols * nt;
+        printf("gemm %-28s %5lld x %5lld, %3d tokens: %7.3f ms  %6.1f GMAC/s (4-token tiles %6.1f), decoding alone "
+               "%.3f ms\n", cases[k].name, (long long)w.nrows, (long long)w.ncols, nt, best[0] * 1e3,
+               macs / best[0] / 1e9, macs / best[1] / 1e9, bd * 1e3);
         free(x), free(y);
     }
 }
@@ -224,4 +237,78 @@ void run_peak_bench(void) {
         printf("%s: %.3f ns per instruction, %.1f G instructions/s (%d)\n", pass ? "SDOT" : "SMMLA", dt / (n * 16) * 1e9,
                n * 16 / dt / 1e9, vgetq_lane_s32(s, 0));
     }
+}
+
+// decode attention (one token against the cache) on a sliding-window layer and a global layer, at several depths,
+// with the cache filled with small random values: time per call, the cache bytes it reads, and the multiply-adds
+void run_att_bench(model *m) {
+    const int nh = (int)m->hp.n_head;
+    for (int pass = 0; pass < 2; pass++) {
+        const layer *L = NULL;
+        for (int il = 0; il < (int)m->hp.n_layer && !L; il++)
+            if (m->L[il].swa == (pass == 0)) L = &m->L[il];
+        if (!L) continue;
+        const int hd = L->head_dim, nkv = L->n_kv;
+        const size_t rows = (size_t)L->kv_len * nkv * hd;
+        for (size_t i = 0; i < rows; i++) {
+            const __fp16 a = (__fp16)((float)((i * 7919) % 2001 - 1000) / 4000.0f);
+            const __fp16 b = (__fp16)((float)((i * 104729) % 2001 - 1000) / 4000.0f);
+            memcpy(&L->k_cache[i], &a, 2);
+            memcpy(&L->v_cache[i], &b, 2);
+        }
+        float *q = (float *)malloc(sizeof(float) * nh * hd), *out = (float *)malloc(sizeof(float) * nh * hd);
+        for (int i = 0; i < nh * hd; i++) q[i] = (float)((i * 31) % 17 - 8) / 8.0f;
+        const int depths[] = {1024, 4096, 16384, 32768};
+        for (size_t d = 0; d < sizeof depths / sizeof depths[0]; d++) {
+            const int n_pos = depths[d] < L->window ? depths[d] : L->window;
+            if (n_pos > L->kv_len || (pass == 0 && d > 0)) continue;
+            double best = 1e9;
+            for (int r = 0; r < 30; r++) {
+                const double t0 = now_s();
+                model_attention(L, nh, 0, n_pos - 1, q, out);
+                const double dt = now_s() - t0;
+                if (dt < best) best = dt;
+            }
+            const double bytes = 2.0 * n_pos * nkv * hd * 2, fma = 2.0 * n_pos * nh * hd;
+            printf("attention %s layer (%d kv heads x %d): %6d positions %8.3f ms  %6.1f GB/s  %6.1f GFMA/s\n",
+                   pass == 0 ? "sliding-window" : "global", nkv, hd, n_pos, best * 1e3, bytes / best / 1e9,
+                   fma / best / 1e9);
+        }
+        free(q), free(out);
+    }
+}
+
+// one decode step's attention over all layers (each with its own cache, filled), at a given depth: per-token cost
+void run_att_bench_all(model *m, int depth) {
+    const int nh = (int)m->hp.n_head;
+    float *q = (float *)malloc(sizeof(float) * nh * 512), *out = (float *)malloc(sizeof(float) * nh * 512);
+    for (int i = 0; i < nh * 512; i++) q[i] = (float)((i * 31) % 17 - 8) / 8.0f;
+    for (int il = 0; il < (int)m->hp.n_layer; il++) {
+        const layer *L = &m->L[il];
+        const size_t rows = (size_t)L->kv_len * L->n_kv * L->head_dim;
+        for (size_t i = 0; i < rows; i++) {
+            const __fp16 a = (__fp16)((float)((i * 7919) % 2001 - 1000) / 4000.0f);
+            memcpy(&L->k_cache[i], &a, 2);
+            memcpy(&L->v_cache[i], &a, 2);
+        }
+    }
+    double best = 1e9, swa_s = 0, glob_s = 0;
+    for (int r = 0; r < 10; r++) {
+        double t_swa = 0, t_glob = 0;
+        const double t0 = now_s();
+        for (int il = 0; il < (int)m->hp.n_layer; il++) {
+            const layer *L = &m->L[il];
+            const int pos = depth - 1, lo = L->swa && pos - L->window + 1 > 0 ? pos - L->window + 1 : 0;
+            const double a = now_s();
+            model_attention(L, nh, lo, pos, q, out);
+            const double b = now_s() - a;
+            if (L->swa) t_swa += b;
+            else t_glob += b;
+        }
+        const double dt = now_s() - t0;
+        if (dt < best) best = dt, swa_s = t_swa, glob_s = t_glob;
+    }
+    printf("attention, all layers, depth %d: %.3f ms per token (sliding-window layers %.3f, global layers %.3f)\n", depth,
+           best * 1e3, swa_s * 1e3, glob_s * 1e3);
+    free(q), free(out);
 }

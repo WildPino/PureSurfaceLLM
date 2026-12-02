@@ -3,7 +3,7 @@
 A **smart** local LLM with 32k context and a runtime written and tuned for **one** machine only: Surface Pro 11,
 Snapdragon X Plus X1P-64-100, 16 GB unified LPDDR5x. Portability is an explicit non-goal.
 
-## Status: Phase 3 — own engine with MTP speculative decoding on Gemma 4 26B-A4B (UD-Q2_K_XL), ×1.58 over llama.cpp (gate G3 awaiting sign-off)
+## Status: Phase 4 — own engine on Gemma 4 26B-A4B (UD-Q2_K_XL): decode with MTP ×1.58 llama.cpp (G3 awaiting sign-off), prefill ×3.08 llama.cpp; long-context work in progress
 
 | Document | Contents |
 |---|---|
