@@ -5,7 +5,7 @@
 
 #include "psw.h"
 
-#define PSL_MAX_BATCH 128  // most tokens per model_forward_batch call
+#define PSL_MAX_BATCH 512  // most tokens per model_forward_batch call
 
 typedef struct {
     int type;

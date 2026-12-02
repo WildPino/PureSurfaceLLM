@@ -1,6 +1,7 @@
 #include "gemma4.h"
 
 #include <arm_neon.h>
+#include <stdatomic.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -255,65 +256,113 @@ static inline __attribute__((always_inline)) void att_values(const uint16_t *v, 
         for (int c = 0; c < C / 4; c++) vst1q_f32(o + (size_t)g * 512 + c0 + 4 * c, acc[g * (C / 4) + c]);
 }
 
+// one KV head over the cache positions lo + t0 .. lo + t0 + nt - 1, for the `group` query heads q (f16-rounded,
+// [group][hd]): o[g][0 .. hd) = sum of exp(s - m[g]) * v, l[g] = sum of exp(s - m[g]). s: scratch of group * (nt + 4).
+static void attn_block(const layer *L, const float *q, int hk, int group, int lo, int t0, int nt, float *s,
+                       float (*o)[512], float *m, float *l) {
+    const int hd = L->head_dim, n_kv = L->n_kv, R = L->kv_len, ld = nt + 4;
+    const size_t stride = (size_t)n_kv * hd;  // between consecutive cache rows of one KV head
+    // the block's slots, in at most two contiguous runs when it wraps around the ring
+    int run_off[2], run_slot[2], run_len[2], nr = 1;
+    run_off[0] = 0;
+    run_slot[0] = (lo + t0) % R;
+    run_len[0] = nt < R - run_slot[0] ? nt : R - run_slot[0];
+    if (run_len[0] < nt) run_off[1] = run_len[0], run_slot[1] = 0, run_len[1] = nt - run_len[0], nr = 2;
+    // scores (attention scale is 1: q_norm and k_norm take its place)
+    for (int r = 0; r < nr; r++) {
+        const uint16_t *k = L->k_cache + (size_t)run_slot[r] * stride + (size_t)hk * hd;
+        float *sr = s + run_off[r];
+        const int n = run_len[r];
+        int t = 0;
+        if (group == 2) {
+            for (; t + 4 <= n; t += 4) att_scores(q, k + t * stride, stride, hd, 4, 2, sr + t, ld);
+            for (; t < n; t++) att_scores(q, k + t * stride, stride, hd, 1, 2, sr + t, ld);
+        } else if (group == 8) {
+            for (; t < n; t++) att_scores(q, k + t * stride, stride, hd, 1, 8, sr + t, ld);
+        } else {
+            for (; t < n; t++)
+                for (int g = 0; g < group; g++) sr[g * ld + t] = vec_dot_f32_f16(q + (size_t)g * hd, k + t * stride, hd);
+        }
+    }
+    // partial softmax of the block
+    for (int g = 0; g < group; g++) {
+        float *sg = s + (size_t)g * ld, mx = -INFINITY;
+        for (int t = 0; t < nt; t++) mx = sg[t] > mx ? sg[t] : mx;
+        double sum = 0;
+        for (int t = 0; t < nt; t++) sum += (sg[t] = expf(sg[t] - mx));
+        m[g] = mx;
+        l[g] = (float)sum;
+    }
+    // weighted sum of the values
+    for (int r = 0; r < nr; r++) {
+        const uint16_t *v = L->v_cache + (size_t)run_slot[r] * stride + (size_t)hk * hd;
+        const float *sr = s + run_off[r];
+        const int n = run_len[r];
+        if (group == 2) {
+            for (int c0 = 0; c0 < hd; c0 += 32) att_values(v, stride, n, sr, ld, 2, 32, c0, o[0], r);
+        } else if (group == 8) {
+            for (int c0 = 0; c0 < hd; c0 += 8) att_values(v, stride, n, sr, ld, 8, 8, c0, o[0], r);
+        } else {
+            if (r == 0)
+                for (int g = 0; g < group; g++) memset(o[g], 0, sizeof(float) * hd);
+            for (int t = 0; t < n; t++)
+                for (int g = 0; g < group; g++) vec_mad_f16(o[g], v + t * stride, sr[g * ld + t], hd);
+        }
+    }
+}
+
 static void attn_worker(void *arg, int ith, int nth) {
     const attn_job *j = arg;
     const layer *L = j->L;
-    const int hd = L->head_dim, n_kv = L->n_kv, group = j->n_head / n_kv, R = L->kv_len;
-    const size_t stride = (size_t)n_kv * hd;  // between consecutive cache rows of one KV head
+    const int hd = L->head_dim, n_kv = L->n_kv, group = j->n_head / n_kv;
     float *s = (float *)_alloca(sizeof(float) * group * (j->block + 4));
     for (int task = ith; task < n_kv * j->n_blocks; task += nth) {
         const int hk = task / j->n_blocks, b = task % j->n_blocks;
         const int t0 = b * j->block, t1 = t0 + j->block < j->n_pos ? t0 + j->block : j->n_pos;
-        const int nt = t1 - t0, ld = nt + 4;
-        const float *q = j->q + (size_t)hk * group * hd;
-        // the block's slots, in at most two contiguous runs when it wraps around the ring
-        int run_off[2], run_slot[2], run_len[2], nr = 1;
-        run_off[0] = 0;
-        run_slot[0] = (j->lo + t0) % R;
-        run_len[0] = nt < R - run_slot[0] ? nt : R - run_slot[0];
-        if (run_len[0] < nt) run_off[1] = run_len[0], run_slot[1] = 0, run_len[1] = nt - run_len[0], nr = 2;
-        // scores (attention scale is 1: q_norm and k_norm take its place)
-        for (int r = 0; r < nr; r++) {
-            const uint16_t *k = L->k_cache + (size_t)run_slot[r] * stride + (size_t)hk * hd;
-            float *sr = s + run_off[r];
-            const int n = run_len[r];
-            int t = 0;
-            if (group == 2) {
-                for (; t + 4 <= n; t += 4) att_scores(q, k + t * stride, stride, hd, 4, 2, sr + t, ld);
-                for (; t < n; t++) att_scores(q, k + t * stride, stride, hd, 1, 2, sr + t, ld);
-            } else if (group == 8) {
-                for (; t < n; t++) att_scores(q, k + t * stride, stride, hd, 1, 8, sr + t, ld);
-            } else {
-                for (; t < n; t++)
-                    for (int g = 0; g < group; g++)
-                        sr[g * ld + t] = vec_dot_f32_f16(q + (size_t)g * hd, k + t * stride, hd);
-            }
+        attn_block(L, j->q + (size_t)hk * group * hd, hk, group, j->lo, t0, t1 - t0, s, att_o[task], att_m[task],
+                   att_l[task]);
+    }
+}
+
+// attention of n consecutive tokens (positions pos0 ..), all in the cache: one task per token and KV head, each over
+// all of its positions in one block. q, out: [n][n_head][hd].
+typedef struct {
+    const layer *L;
+    const float *q;
+    float *out;
+    int n, nh, pos0;
+    _Alignas(64) atomic_int next;
+} attn_batch_job;
+
+static _Thread_local float *att_s;
+static _Thread_local size_t att_s_cap;
+
+static void attn_batch_worker(void *arg, int ith, int nth) {
+    (void)ith, (void)nth;
+    attn_batch_job *j = arg;
+    const layer *L = j->L;
+    const int hd = L->head_dim, n_kv = L->n_kv, group = j->nh / n_kv;
+    float q16[ATT_MAX_GROUP * 512], m[ATT_MAX_GROUP], l[ATT_MAX_GROUP];
+    static _Thread_local float o[ATT_MAX_GROUP][512];
+    for (;;) {
+        const int task = atomic_fetch_add_explicit(&j->next, 1, memory_order_relaxed);
+        if (task >= j->n * n_kv) return;
+        // the last tokens see the most positions: hand them out first
+        const int t = j->n - 1 - task / n_kv, hk = task % n_kv, pos = j->pos0 + t;
+        const int lo = L->swa && pos - L->window + 1 > 0 ? pos - L->window + 1 : 0, n_pos = pos - lo + 1;
+        const size_t need = (size_t)group * (n_pos + 4);
+        if (att_s_cap < need) {
+            free(att_s);
+            att_s_cap = need + need / 2;
+            att_s = (float *)malloc(sizeof(float) * att_s_cap);
         }
-        // partial softmax of the block
+        const float *q = j->q + ((size_t)t * j->nh + (size_t)hk * group) * hd;
+        for (int i = 0; i < group * hd; i++) q16[i] = (float)(__fp16)q[i];
+        attn_block(L, q16, hk, group, lo, 0, n_pos, att_s, o, m, l);
         for (int g = 0; g < group; g++) {
-            float *sg = s + (size_t)g * ld, mx = -INFINITY;
-            for (int t = 0; t < nt; t++) mx = sg[t] > mx ? sg[t] : mx;
-            double sum = 0;
-            for (int t = 0; t < nt; t++) sum += (sg[t] = expf(sg[t] - mx));
-            att_m[task][g] = mx;
-            att_l[task][g] = (float)sum;
-        }
-        // weighted sum of the values
-        float *o = att_o[task][0];
-        for (int r = 0; r < nr; r++) {
-            const uint16_t *v = L->v_cache + (size_t)run_slot[r] * stride + (size_t)hk * hd;
-            const float *sr = s + run_off[r];
-            const int n = run_len[r];
-            if (group == 2) {
-                for (int c0 = 0; c0 < hd; c0 += 32) att_values(v, stride, n, sr, ld, 2, 32, c0, o, r);
-            } else if (group == 8) {
-                for (int c0 = 0; c0 < hd; c0 += 8) att_values(v, stride, n, sr, ld, 8, 8, c0, o, r);
-            } else {
-                if (r == 0)
-                    for (int g = 0; g < group; g++) memset(att_o[task][g], 0, sizeof(float) * hd);
-                for (int t = 0; t < n; t++)
-                    for (int g = 0; g < group; g++) vec_mad_f16(att_o[task][g], v + t * stride, sr[g * ld + t], hd);
-            }
+            float *dst = j->out + ((size_t)t * j->nh + (size_t)hk * group + g) * hd;
+            const float inv = 1.0f / l[g];
+            for (int c = 0; c < hd; c++) dst[c] = o[g][c] * inv;
         }
     }
 }
@@ -603,6 +652,125 @@ static void batch_alloc(model *m) {
     m->b = b;
 }
 
+// Per-token work of a batch (norms, rope, routing, GEGLU, combining) runs as parallel stages: token t is handled by
+// one thread with the same arithmetic as the one-token path, so the results do not depend on the split.
+typedef struct {
+    model *m;
+    struct batch_scratch *b;
+    layer *L;
+    int n, pos0, all_logits;
+} batch_ctx;
+
+typedef void (*stage_fn)(const batch_ctx *c, int t);
+static struct {
+    stage_fn fn;
+    const batch_ctx *c;
+} SJ;
+
+static void stage_worker(void *arg, int ith, int nth) {
+    (void)arg;
+    for (int t = ith; t < SJ.c->n; t += nth) SJ.fn(SJ.c, t);
+}
+
+static void run_stage(const batch_ctx *c, stage_fn fn) {
+    if (c->n < 8 || pool_size() == 1) {
+        for (int t = 0; t < c->n; t++) fn(c, t);
+        return;
+    }
+    SJ.fn = fn;
+    SJ.c = c;
+    pool_run(stage_worker, NULL);
+}
+
+static int b_idx[PSL_MAX_BATCH][16], b_order[PSL_MAX_BATCH * 16];
+static float b_wsel[PSL_MAX_BATCH][16];
+
+static void st_attn_norm(const batch_ctx *c, int t) {
+    const int E = (int)c->m->hp.n_embd;
+    rmsnorm(c->b->h + (size_t)t * E, c->b->x + (size_t)t * E, c->L->attn_norm, E, c->m->hp.rms_eps);
+}
+
+static void st_qk(const batch_ctx *c, int t) {
+    const psw_hparams *hp = &c->m->hp;
+    const layer *L = c->L;
+    const int hd = L->head_dim, nkv = L->n_kv, nh = (int)hp->n_head, HQl = nh * hd, HKl = nkv * hd;
+    const float eps = hp->rms_eps;
+    float *q = c->b->q + (size_t)t * HQl, *k = c->b->k + (size_t)t * HKl, *v = c->b->v + (size_t)t * HKl;
+    if (!L->wv.data) memcpy(v, k, sizeof(float) * HKl);  // global layers: V comes from K
+    for (int h = 0; h < nh; h++) rmsnorm(q + h * hd, q + h * hd, L->q_norm, hd, eps);
+    for (int h = 0; h < nkv; h++) {
+        rmsnorm(k + h * hd, k + h * hd, L->k_norm, hd, eps);
+        rmsnorm(v + h * hd, v + h * hd, NULL, hd, eps);
+    }
+    const float base = L->swa ? hp->rope_base_swa : hp->rope_base;
+    const float *ff = L->swa ? NULL : c->m->rope_freqs;
+    rope_neox(q, nh, hd, c->pos0 + t, base, ff);
+    rope_neox(k, nkv, hd, c->pos0 + t, base, ff);
+    const int slot = (c->pos0 + t) % L->kv_len;
+    f32_to_f16_row(L->k_cache + (size_t)slot * HKl, k, HKl);
+    f32_to_f16_row(L->v_cache + (size_t)slot * HKl, v, HKl);
+}
+
+static void st_post_attn(const batch_ctx *c, int t) {
+    const psw_hparams *hp = &c->m->hp;
+    const int E = (int)hp->n_embd;
+    const float eps = hp->rms_eps, rs = 1.0f / sqrtf((float)E);
+    float *a = c->b->a + (size_t)t * E, *x1 = c->b->x1 + (size_t)t * E, *ri = c->b->router_in + (size_t)t * E;
+    rmsnorm(a, a, c->L->post_attn_norm, E, eps);
+    vec_add(x1, a, c->b->x + (size_t)t * E, E);
+    // router input: rmsnorm without weight, / sqrt(n_embd), * router scale
+    rmsnorm(ri, x1, NULL, E, eps);
+    for (int i = 0; i < E; i++) ri[i] *= rs * c->L->router_scale[i];
+}
+
+static void st_route(const batch_ctx *c, int t) {
+    const psw_hparams *hp = &c->m->hp;
+    const int E = (int)hp->n_embd, n_exp = (int)hp->n_expert, n_used = (int)hp->n_expert_used;
+    float probs[256];
+    memcpy(probs, c->b->router_logits + (size_t)t * n_exp, sizeof(float) * n_exp);
+    softmax(probs, n_exp);
+    top_k(probs, n_exp, n_used, b_idx[t]);
+    float wsum = 0.f;
+    for (int i = 0; i < n_used; i++) wsum += (b_wsel[t][i] = probs[b_idx[t][i]]);
+    for (int i = 0; i < n_used; i++) b_wsel[t][i] /= wsum;
+    const float *x1 = c->b->x1 + (size_t)t * E;
+    rmsnorm(c->b->h + (size_t)t * E, x1, c->L->ffn_norm, E, hp->rms_eps);
+    rmsnorm(c->b->moe_in + (size_t)t * E, x1, c->L->pre_ffw_norm_2, E, hp->rms_eps);
+}
+
+static void st_geglu(const batch_ctx *c, int t) {
+    const psw_hparams *hp = &c->m->hp;
+    const int n_used = (int)hp->n_expert_used, n_ffe = (int)hp->n_ff_exp;
+    float *g = c->b->mlp_g + (size_t)t * hp->n_ff;
+    geglu(g, g, c->b->mlp_u + (size_t)t * hp->n_ff, (int)hp->n_ff);
+    for (int i = 0; i < n_used; i++) {  // the token's expert rows
+        float *e = c->b->eg + (size_t)b_order[t * n_used + i] * 2 * n_ffe;
+        geglu(e, e, e + n_ffe, n_ffe);
+    }
+}
+
+static void st_combine(const batch_ctx *c, int t) {
+    const psw_hparams *hp = &c->m->hp;
+    const layer *L = c->L;
+    const int E = (int)hp->n_embd, n_used = (int)hp->n_expert_used;
+    const float eps = hp->rms_eps;
+    struct batch_scratch *b = c->b;
+    float *moe = b->moe + (size_t)t * E, *mlp = b->mlp + (size_t)t * E, *a = b->a + (size_t)t * E;
+    memset(moe, 0, sizeof(float) * E);
+    for (int i = 0; i < n_used; i++) {  // in top-k order, as model_forward
+        float *d = b->ed + (size_t)b_order[t * n_used + i] * E;
+        vec_scale(d, L->down_exps_scale[b_idx[t][i]], E);
+        vec_mad_f32(moe, d, b_wsel[t][i], E);
+    }
+    rmsnorm(mlp, mlp, L->post_ffw_norm_1, E, eps);
+    rmsnorm(moe, moe, L->post_ffw_norm_2, E, eps);
+    vec_add(a, mlp, moe, E);
+    rmsnorm(a, a, L->post_ffw_norm, E, eps);
+    float *x = b->x + (size_t)t * E;
+    vec_add(x, a, b->x1 + (size_t)t * E, E);
+    vec_scale(x, L->out_scale, E);
+}
+
 const float *model_forward_batch(model *m, const int *tokens, int n, int pos0, int all_logits) {
     if (n == 1 && !all_logits) return model_forward(m, tokens[0], pos0);
     if (n > PSL_MAX_BATCH || (all_logits && n > PSL_MAX_LOGITS)) {
@@ -624,55 +792,41 @@ const float *model_forward_batch(model *m, const int *tokens, int n, int pos0, i
     }
     PROF(11);
 
-    static int idx[PSL_MAX_BATCH][16], count[256], start[256], order[PSL_MAX_BATCH * 16];
+    static int count[256], start[256];
     static int tok_of[PSL_MAX_BATCH * 16];  // grouped (token, slot) rows: the token of each
-    static float wsel[PSL_MAX_BATCH][16];
+    int (*idx)[16] = b_idx, *order = b_order;
     static weight eg[256], ed[256];
     static mv_item it[2 + 256];
 
     for (int il = 0; il < (int)hp->n_layer; il++) {
         layer *L = &m->L[il];
-        const int hd = L->head_dim, nkv = L->n_kv, HQl = nh * hd, HKl = nkv * hd;
+        const int hd = L->head_dim, HQl = nh * hd;
 
+        const batch_ctx bc = {m, b, L, n, pos0, all_logits};
         // --- attention
-        for (int t = 0; t < n; t++) rmsnorm(b->h + (size_t)t * E, b->x + (size_t)t * E, L->attn_norm, E, eps);
+        run_stage(&bc, st_attn_norm);
         {
             mv_item qkv[3] = {{&L->wq, b->h, b->q, n}, {&L->wk, b->h, b->k, n}, {&L->wv, b->h, b->v, n}};
             matvec_multi(qkv, L->wv.data ? 3 : 2);
             PROF(0);
         }
-        const float base = L->swa ? hp->rope_base_swa : hp->rope_base;
-        const float *ff = L->swa ? NULL : m->rope_freqs;
-        for (int t = 0; t < n; t++) {
-            float *q = b->q + (size_t)t * HQl, *k = b->k + (size_t)t * HKl, *v = b->v + (size_t)t * HKl;
-            if (!L->wv.data) memcpy(v, k, sizeof(float) * HKl);  // global layers: V comes from K
-            for (int h = 0; h < nh; h++) rmsnorm(q + h * hd, q + h * hd, L->q_norm, hd, eps);
-            for (int h = 0; h < nkv; h++) {
-                rmsnorm(k + h * hd, k + h * hd, L->k_norm, hd, eps);
-                rmsnorm(v + h * hd, v + h * hd, NULL, hd, eps);
-            }
-            rope_neox(q, nh, hd, pos0 + t, base, ff);
-            rope_neox(k, nkv, hd, pos0 + t, base, ff);
-            const int slot = (pos0 + t) % L->kv_len;
-            f32_to_f16_row(L->k_cache + (size_t)slot * HKl, k, HKl);
-            f32_to_f16_row(L->v_cache + (size_t)slot * HKl, v, HKl);
-        }
+        run_stage(&bc, st_qk);
         PROF(1);
-        for (int t = 0; t < n; t++) attention(m, L, pos0 + t, b->q + (size_t)t * HQl, b->att + (size_t)t * HQl);
+        if (n < 5) {  // as in model_forward (MTP verification must match it exactly)
+            for (int t = 0; t < n; t++) attention(m, L, pos0 + t, b->q + (size_t)t * HQl, b->att + (size_t)t * HQl);
+        } else {
+            static attn_batch_job aj;
+            aj.L = L, aj.q = b->q, aj.out = b->att, aj.n = n, aj.nh = nh, aj.pos0 = pos0;
+            atomic_store_explicit(&aj.next, 0, memory_order_relaxed);
+            pool_run(attn_batch_worker, &aj);
+            PROF(2);
+        }
         {
             mv_item wo = {&L->wo, b->att, b->a, n};
             matvec_multi(&wo, 1);
             PROF(3);
         }
-        const float rs = 1.0f / sqrtf((float)E);
-        for (int t = 0; t < n; t++) {
-            float *a = b->a + (size_t)t * E, *x1 = b->x1 + (size_t)t * E, *ri = b->router_in + (size_t)t * E;
-            rmsnorm(a, a, L->post_attn_norm, E, eps);
-            vec_add(x1, a, b->x + (size_t)t * E, E);
-            // router input: rmsnorm without weight, / sqrt(n_embd), * router scale
-            rmsnorm(ri, x1, NULL, E, eps);
-            for (int i = 0; i < E; i++) ri[i] *= rs * L->router_scale[i];
-        }
+        run_stage(&bc, st_post_attn);
         {
             mv_item r = {&L->router, b->router_in, b->router_logits, n};
             matvec_multi(&r, 1);
@@ -680,17 +834,10 @@ const float *model_forward_batch(model *m, const int *tokens, int n, int pos0, i
         }
 
         // --- routing: top-k per token, then the (token, slot) pairs grouped by expert
+        run_stage(&bc, st_route);  // also the two FFN input norms
         memset(count, 0, sizeof(int) * n_exp);
-        for (int t = 0; t < n; t++) {
-            float probs[256];
-            memcpy(probs, b->router_logits + (size_t)t * n_exp, sizeof(float) * n_exp);
-            softmax(probs, n_exp);
-            top_k(probs, n_exp, n_used, idx[t]);
-            float wsum = 0.f;
-            for (int i = 0; i < n_used; i++) wsum += (wsel[t][i] = probs[idx[t][i]]);
-            for (int i = 0; i < n_used; i++) wsel[t][i] /= wsum;
+        for (int t = 0; t < n; t++)
             for (int i = 0; i < n_used; i++) count[idx[t][i]]++;
-        }
         for (int e = 0, acc = 0; e < n_exp; e++) start[e] = acc, acc += count[e];
         {
             int fill[256];
@@ -699,11 +846,6 @@ const float *model_forward_batch(model *m, const int *tokens, int n, int pos0, i
                 for (int i = 0; i < n_used; i++) order[t * n_used + i] = fill[idx[t][i]]++;  // row of (t, i)
             for (int t = 0; t < n; t++)
                 for (int i = 0; i < n_used; i++) tok_of[order[t * n_used + i]] = t;
-        }
-        for (int t = 0; t < n; t++) {
-            const float *x1 = b->x1 + (size_t)t * E;
-            rmsnorm(b->h + (size_t)t * E, x1, L->ffn_norm, E, eps);
-            rmsnorm(b->moe_in + (size_t)t * E, x1, L->pre_ffw_norm_2, E, eps);
         }
         PROF(5);
 
@@ -722,14 +864,7 @@ const float *model_forward_batch(model *m, const int *tokens, int n, int pos0, i
         }
         matvec_multi(it, n_it);
         PROF(6);
-        for (int t = 0; t < n; t++) {
-            float *g = b->mlp_g + (size_t)t * hp->n_ff;
-            geglu(g, g, b->mlp_u + (size_t)t * hp->n_ff, (int)hp->n_ff);
-        }
-        for (int r = 0; r < n * n_used; r++) {
-            float *g = b->eg + (size_t)r * 2 * n_ffe;
-            geglu(g, g, g + n_ffe, n_ffe);
-        }
+        run_stage(&bc, st_geglu);
         n_it = 0;
         it[n_it++] = (mv_item){&L->ffn_down, b->mlp_g, b->mlp, n};
         for (int e = 0; e < n_exp; e++) {
@@ -742,22 +877,7 @@ const float *model_forward_batch(model *m, const int *tokens, int n, int pos0, i
         }
         matvec_multi(it, n_it);
         PROF(8);
-        for (int t = 0; t < n; t++) {
-            float *moe = b->moe + (size_t)t * E, *mlp = b->mlp + (size_t)t * E, *a = b->a + (size_t)t * E;
-            memset(moe, 0, sizeof(float) * E);
-            for (int i = 0; i < n_used; i++) {  // in top-k order, as model_forward
-                float *d = b->ed + (size_t)order[t * n_used + i] * E;
-                vec_scale(d, L->down_exps_scale[idx[t][i]], E);
-                vec_mad_f32(moe, d, wsel[t][i], E);
-            }
-            rmsnorm(mlp, mlp, L->post_ffw_norm_1, E, eps);
-            rmsnorm(moe, moe, L->post_ffw_norm_2, E, eps);
-            vec_add(a, mlp, moe, E);
-            rmsnorm(a, a, L->post_ffw_norm, E, eps);
-            float *x = b->x + (size_t)t * E;
-            vec_add(x, a, b->x1 + (size_t)t * E, E);
-            vec_scale(x, L->out_scale, E);
-        }
+        run_stage(&bc, st_combine);
         PROF(9);
     }
 

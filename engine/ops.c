@@ -3,6 +3,8 @@
 #include <arm_neon.h>
 #include <math.h>
 #include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "kernels.h"
@@ -53,21 +55,39 @@ static void mv_worker(void *arg, int ith, int nth) {
     }
 }
 
+// relative cost of one row of an item: its bytes for up to 4 tokens (the row kernels read each row once), and
+// growing with the tokens in the GEMM (decode once, then compute per token)
+static double row_cost(const mv_item *it) {
+    const int nt = it->n > 1 ? it->n : 1;
+    return (double)it->w->row_bytes * (nt >= 5 ? (2 + nt) / 4.0 : 1.0);
+}
+
 void matvec_multi(const mv_item *items, int n) {
-    size_t total = 0;
-    for (int i = 0; i < n; i++) total += (size_t)items[i].w->nrows * items[i].w->row_bytes;
-    // about 16 chunks per thread, at least 16 KB each
-    size_t target = total / ((size_t)pool_size() * 16);
+    double total = 0;
+    for (int i = 0; i < n; i++) total += (double)items[i].w->nrows * row_cost(&items[i]);
+    // about 16 chunks per thread, at least 16 KB of weights each
+    double target = total / ((double)pool_size() * 16);
     if (target < (16 << 10)) target = 16 << 10;
+    // items with the costliest rows first, so that the last chunks handed out are cheap ones
+    int order[2 + 512];
+    const int no = n < (int)(sizeof order / sizeof order[0]) ? n : (int)(sizeof order / sizeof order[0]);
+    for (int i = 0; i < no; i++) order[i] = i;
+    for (int i = 1; i < no; i++)
+        for (int k = i; k > 0 && row_cost(&items[order[k]]) > row_cost(&items[order[k - 1]]); k--) {
+            const int tmp = order[k];
+            order[k] = order[k - 1];
+            order[k - 1] = tmp;
+        }
     J.n_chunks = 0;
-    for (int i = 0; i < n; i++) {
+    for (int oi = 0; oi < n; oi++) {
+        const int i = oi < no ? order[oi] : oi;
         const weight *w = items[i].w;
-        int64_t rows = (int64_t)(target / w->row_bytes);
+        int64_t rows = (int64_t)(target / row_cost(&items[i]));
         rows = rows < 4 ? 4 : rows & ~(int64_t)3;
         for (int64_t r = 0; r < w->nrows; r += rows) {
-            if (J.n_chunks == MAX_CHUNKS) {  // too many: merge the rest of this item into one chunk
-                J.chunks[J.n_chunks - 1].r1 = w->nrows;
-                break;
+            if (J.n_chunks == MAX_CHUNKS) {  // cannot happen: at most 16 per thread plus one per item
+                fprintf(stderr, "matvec_multi: too many chunks\n");
+                exit(1);
             }
             J.chunks[J.n_chunks++] = (mv_chunk){&items[i], r, r + rows < w->nrows ? r + rows : w->nrows};
         }

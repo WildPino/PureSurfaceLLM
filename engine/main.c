@@ -7,8 +7,8 @@
 // --lock pins the always-read weights in RAM.
 // --warm touches every page of the model once before running.
 // -r N runs the whole prompt + generation N times in the same process (warm measurements, as llama-bench does).
-// --batch B feeds the prompt in batches of B tokens (model_forward_batch); --batch-check uses batches of
-// PSL_MAX_LOGITS and prints every position, to compare the batched path with the one-token path.
+// --batch B feeds the prompt in batches of B tokens (default PSL_MAX_BATCH, 1 with --dump); --batch-check uses
+// batches of PSL_MAX_LOGITS and prints every position, to compare the batched path with the one-token path.
 // --mtp head.psw drafts up to --draft K tokens per step with the MTP head and verifies them in one batched target
 // forward pass (greedy: the output is the target's own greedy sequence). --p-min P stops drafting at the first draft
 // token whose probability under the head is below P (default 0.85; 0 always drafts K); --mtp-log prints those
@@ -17,6 +17,8 @@
 // decoding and MTP, so that both are measured in the same thermal state. --draft-vocab ids.txt [--draft-n N] restricts
 // the drafts to the first N token ids of the file (FR-Spec, tools/draft_vocab.py); the output does not change.
 // --ids-out f writes the generated token ids of the last repetition, one per line.
+// --ab-batch B2: the odd repetitions feed the prompt in batches of B2 instead of --batch (prefill A/B in one process).
+// --no-gemm keeps the row kernels for batches of 5 tokens or more (the SMMLA GEMM is the default there).
 // --text prints only the generated text (statistics go to stderr).
 // --bench measures the kernel throughput per weight type instead.
 // --ref uses the reference (dequantize + float) row kernels instead of the NEON ones.
@@ -30,6 +32,7 @@
 #include <psapi.h>
 
 #include "bench.h"
+#include "kernels.h"
 #include "gemma4.h"
 #include "mtp.h"
 #include "ops.h"
@@ -166,7 +169,7 @@ static int on_logits(model *m, int p, int in, const float *logits, double dt, in
 int main(int argc, char **argv) {
     const char *path = NULL, *tokens = NULL, *dump_path = NULL, *mtp_path = NULL, *vocab_path = NULL, *ids_out = NULL;
     int n_gen = 0, threads = 10, ctx = 4096, ref = 0, quiet = 0, bench = 0, text = 0, n_done = 0, lock = 0, prefetch = 0, profile = 0,
-        warm = 0, reps = 1, batch = 1, batch_check = 0, n_draft = 3, mtp_log = 0, verify_bench = 0, ab = 0, draft_n = 0;
+        warm = 0, reps = 1, batch = 0, batch_check = 0, n_draft = 3, mtp_log = 0, verify_bench = 0, ab = 0, draft_n = 0, ab_batch = 0;
     float p_min = 0.85f;  // P3.2: K = 3, P = 0.85 is the fastest setting measured
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -199,6 +202,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--warm")) warm = 1;
         else if (!strcmp(a, "-r")) reps = atoi(v), i++;
         else if (!strcmp(a, "--batch")) batch = atoi(v), i++;
+        else if (!strcmp(a, "--ab-batch")) ab_batch = atoi(v), i++;
         else if (!strcmp(a, "--mtp")) mtp_path = v, i++;
         else if (!strcmp(a, "--draft")) n_draft = atoi(v), i++;
         else if (!strcmp(a, "--p-min")) p_min = (float)atof(v), i++;
@@ -208,6 +212,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--draft-vocab")) vocab_path = v, i++;
         else if (!strcmp(a, "--draft-n")) draft_n = atoi(v), i++;
         else if (!strcmp(a, "--ids-out")) ids_out = v, i++;
+        else if (!strcmp(a, "--no-gemm")) kernel_set_gemm(0);
+        else if (!strcmp(a, "--gemm-check")) bench = 2;
+        else if (!strcmp(a, "--gemm-bench")) bench = 3;
+        else if (!strcmp(a, "--peak-bench")) bench = 4;
         else if (!strcmp(a, "--batch-check")) batch = PSL_MAX_LOGITS, batch_check = 1;
         else {
             fprintf(stderr, "unknown argument %s\n", a);
@@ -226,6 +234,7 @@ int main(int argc, char **argv) {
         if (*p == ',') p++;
     }
 
+    if (batch == 0) batch = dump_path ? 1 : PSL_MAX_BATCH;  // the dump records come from the one-token path
     pool_init(threads);
     matvec_set_mode(ref ? 0 : 1);
     model m;
@@ -278,7 +287,10 @@ int main(int argc, char **argv) {
     }
     static float h_tgt[8192], h_dft[8192];
     if (bench) {
-        run_kernel_bench(&m, 5);
+        if (bench == 2) run_gemm_check(&m);
+        else if (bench == 3) run_gemm_bench(&m);
+        else if (bench == 4) run_peak_bench();
+        else run_kernel_bench(&m, 5);
         model_free(&m);
         pool_shutdown();
         return 0;
@@ -298,15 +310,21 @@ int main(int argc, char **argv) {
         model_profile_reset();
         int tok = prompt[0];
         double t_prompt = 0, t_gen = 0;
-        DWORD faults0 = 0;
+        DWORD faults0 = 0, faults_p = 0;
+        {
+            PROCESS_MEMORY_COUNTERS pmc;
+            K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc);
+            faults_p = pmc.PageFaultCount;
+        }
         int stop = 0, n_steps = 0, n_drafted = 0, n_accepted = 0;
         double t_draft = 0, t_verify = 0, t_gen0 = 0;
         int pos = 0;
         for (; pos < n_prompt + n_gen && pos < ctx && !stop;) {
             // prompt tokens go in chunks of `batch`; --batch-check takes chunks of PSL_MAX_LOGITS with every logit
             int c = 1, all = 0;
-            if (batch > 1 && pos < n_prompt) {
-                c = n_prompt - pos < batch ? n_prompt - pos : batch;
+            const int bsz = ab_batch && rep % 2 ? ab_batch : batch;  // --ab-batch: odd repetitions use the other size
+            if (bsz > 1 && pos < n_prompt) {
+                c = n_prompt - pos < bsz ? n_prompt - pos : bsz;
                 if (c > ctx - pos) c = ctx - pos;
                 if (batch_check) {
                     if (c > PSL_MAX_LOGITS) c = PSL_MAX_LOGITS;
@@ -323,6 +341,10 @@ int main(int argc, char **argv) {
                 PROCESS_MEMORY_COUNTERS pmc;
                 K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc);
                 faults0 = pmc.PageFaultCount;
+                if (profile)
+                    fprintf(stderr, "prompt page faults: %lu (%.1f per token), working set %.2f GB\n",
+                            (unsigned long)(faults0 - faults_p), (double)(faults0 - faults_p) / n_prompt,
+                            pmc.WorkingSetSize / 1e9);
                 t_gen0 = now_s();  // generation is timed on the wall clock, host work included
             }
             if (use_mtp && pos >= n_prompt) {

@@ -7,6 +7,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include "kernels.h"
 #include "ops.h"
 #include "pool.h"
 #include "quants.h"
@@ -132,4 +133,95 @@ void run_kernel_bench(model *m, int reps) {
     }
     free(x);
     free(y);
+}
+
+// The GEMM (batches of 5+ tokens) against the row kernels on the same inputs, per weight type: the largest
+// difference relative to the largest output.
+void run_gemm_check(model *m) {
+    const layer *L = &m->L[0];
+    const weight *ws[] = {&m->tok_embd, &L->wq, &L->wo, &L->wk, &L->ffn_gate, &L->ffn_down, &L->gate_up_exps,
+                          &L->down_exps, &m->L[29].gate_up_exps, &L->router};
+    const char *names[] = {"tok_embd", "wq", "wo", "wk", "ffn_gate", "ffn_down", "gate_up_exps", "down_exps",
+                           "gate_up_exps L29", "router (F32)"};
+    for (int nt = 5; nt <= 9; nt += 4)
+        for (size_t k = 0; k < sizeof ws / sizeof ws[0]; k++) {
+            weight w = *ws[k];
+            if (w.nrows > 1024) w.nrows = 1024;
+            float *x = (float *)malloc(sizeof(float) * w.ncols * nt);
+            float *y0 = (float *)malloc(sizeof(float) * w.nrows * nt), *y1 = (float *)malloc(sizeof(float) * w.nrows * nt);
+            for (int t = 0; t < nt; t++)
+                for (int64_t j = 0; j < w.ncols; j++)
+                    x[t * w.ncols + j] = (float)(((j + 31 * t) * 7919 % 2003) - 1001) / 1001.0f * (1 + t % 3);
+            mv_item it = {&w, x, y0, nt};
+            kernel_set_gemm(0);
+            matvec_multi(&it, 1);
+            it.y = y1;
+            kernel_set_gemm(1);
+            matvec_multi(&it, 1);
+            double dmax = 0, ymax = 0;
+            for (int64_t i = 0; i < w.nrows * nt; i++) {
+                const double d = y1[i] - y0[i];
+                dmax = d < 0 ? (-d > dmax ? -d : dmax) : (d > dmax ? d : dmax);
+                ymax = y0[i] < 0 ? (-y0[i] > ymax ? -y0[i] : ymax) : (y0[i] > ymax ? y0[i] : ymax);
+            }
+            printf("gemm check %-18s type %2d  %d tokens  max |diff| %.3g  max |y| %.3g  rel %.2g\n", names[k], w.type, nt,
+                   dmax, ymax, dmax / ymax);
+            free(x), free(y0), free(y1);
+        }
+}
+
+// GEMM throughput (batches of many tokens, as in prefill), in multiply-adds per second
+void run_gemm_bench(model *m) {
+    const layer *L = &m->L[0];
+    struct {
+        const char *name;
+        const weight *w;
+        int64_t rows;
+        int nt;
+    } cases[] = {{"ffn_gate 4 rows (quantize)", &L->ffn_gate, 4, 128}, {"ffn_down 4 rows (quantize)", &L->ffn_down, 4, 128},
+                 {"ffn_gate (Q5_K)", &L->ffn_gate, 0, 128}, {"wq (Q5_K)", &L->wq, 0, 128},
+                 {"wk (Q6_K)", &L->wk, 0, 128}, {"ffn_down (Q8_0)", &L->ffn_down, 0, 128},
+                 {"4 experts gate_up (IQ2_XS)", &L->gate_up_exps, 4 * 2 * 704, 8},
+                 {"4 experts gate_up (IQ2_XS)", &L->gate_up_exps, 4 * 2 * 704, 32},
+                 {"4 experts down (IQ4_NL)", &L->down_exps, 4 * 2816, 8},
+                 {"4 experts down (IQ4_NL)", &L->down_exps, 4 * 2816, 32}};
+    for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        weight w = *cases[k].w;
+        if (cases[k].rows) w.nrows = cases[k].rows;
+        const int nt = cases[k].nt;
+        float *x = (float *)malloc(sizeof(float) * w.ncols * nt), *y = (float *)malloc(sizeof(float) * w.nrows * nt);
+        for (int64_t j = 0; j < w.ncols * nt; j++) x[j] = (float)((j * 7919 % 2003) - 1001) / 1001.0f;
+        mv_item it = {&w, x, y, nt};
+        double best = 1e9;
+        for (int r = 0; r < 20; r++) {
+            const double t0 = now_s();
+            matvec_multi(&it, 1);
+            const double dt = now_s() - t0;
+            if (dt < best) best = dt;
+        }
+        printf("gemm %-28s %5lld x %5lld, %3d tokens: %7.3f ms  %6.1f GMAC/s\n", cases[k].name, (long long)w.nrows,
+               (long long)w.ncols, nt, best * 1e3, (double)w.nrows * w.ncols * nt / best / 1e9);
+        free(x), free(y);
+    }
+}
+
+#include <arm_neon.h>
+// peak throughput of independent SMMLA and SDOT instructions on one core (operands stay in registers)
+void run_peak_bench(void) {
+    int8x16_t a = vdupq_n_s8(1), b = vdupq_n_s8(2);
+    int32x4_t acc[16];
+    for (int k = 0; k < 16; k++) acc[k] = vdupq_n_s32(k);
+    const long n = 50000000;
+    for (int pass = 0; pass < 2; pass++) {
+        double t0 = now_s();
+        for (long i = 0; i < n; i++) {
+            for (int k = 0; k < 16; k++) acc[k] = pass ? vdotq_s32(acc[k], a, b) : vmmlaq_s32(acc[k], a, b);
+            __asm__ volatile("" : "+w"(a), "+w"(b));
+        }
+        const double dt = now_s() - t0;
+        int32x4_t s = acc[0];
+        for (int k = 1; k < 16; k++) s = vaddq_s32(s, acc[k]);
+        printf("%s: %.3f ns per instruction, %.1f G instructions/s (%d)\n", pass ? "SDOT" : "SMMLA", dt / (n * 16) * 1e9,
+               n * 16 / dt / 1e9, vgetq_lane_s32(s, 0));
+    }
 }
