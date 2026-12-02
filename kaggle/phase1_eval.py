@@ -4,10 +4,12 @@
 #   1. build llama.cpp (CUDA, sm_75) in /tmp from CONFIG["llama_repo"]/["llama_branch"], unless a prebuilt
 #      llama-bin folder is mounted (dataset or an earlier kernel's output, via "kernel_sources");
 #   2. clone this repo for eval/harness.py;
-#   3. for each model: download the GGUF, start llama-server, run the harness, stop the server;
+#   3. for each model: download the GGUF (and rebuild a local mix from it, see build_mix), start llama-server, run
+#      the harness, stop the server;
 #   4. leave results in /kaggle/working/results (jsonl per task + summary.jsonl).
 
 import glob
+import hashlib
 import json
 import os
 import shutil
@@ -139,6 +141,31 @@ def wait_health(port, proc, timeout=1800):
     return False
 
 
+def build_mix(base, m):
+    """A model entry with "donor": the hub file is the base, and the tensors named by the entry come from a GGUF in
+    an attached dataset (tools/gguf_swap_experts.py); the result's sha256 must equal the local file's."""
+    t0 = time.time()
+    donor = glob.glob(f"/kaggle/input/**/{m['donor']}", recursive=True)[0]
+    gguf_py = "/tmp/llama.cpp/gguf-py"
+    if not os.path.exists(os.path.join(gguf_py, "gguf", "constants.py")) or \
+            "IQ2_KS" not in open(os.path.join(gguf_py, "gguf", "constants.py")).read():
+        sh(f"git clone -q --depth 1 {CONFIG.get('gguf_py_repo', 'https://github.com/ikawrakow/ik_llama.cpp')} /tmp/ggufpy")
+        gguf_py = "/tmp/ggufpy/gguf-py"
+    out = os.path.join("/tmp/models", m["mix_file"])
+    sh(f"PYTHONPATH={gguf_py} {sys.executable} /tmp/psl/tools/gguf_swap_experts.py {base} {donor} {out} "
+       f"--pattern {m.get('pattern', 'ffn_gate_up_exps')} --only-type {m.get('only_type', 'IQ2_XS')}")
+    os.remove(base)
+    h = hashlib.sha256()
+    with open(out, "rb") as f:
+        for chunk in iter(lambda: f.read(64 << 20), b""):
+            h.update(chunk)
+    ok = h.hexdigest() == m.get("sha256", h.hexdigest())
+    log_event(stage="mix", model=m["tag"], seconds=round(time.time() - t0), sha256=h.hexdigest(), ok=ok)
+    if not ok:
+        raise RuntimeError("the rebuilt mix differs from the local file")
+    return out
+
+
 for m in CONFIG["models"]:
     tag = m["tag"]
     try:
@@ -146,6 +173,8 @@ for m in CONFIG["models"]:
         path = hf_hub_download(m["repo"], m["file"], local_dir="/tmp/models")
         log_event(stage="download", model=tag, seconds=round(time.time() - t0),
                   gb=round(os.path.getsize(path) / 1e9, 2))
+        if m.get("donor"):
+            path = build_mix(path, m)
 
         want = m.get("slots", CONFIG.get("slots", 8))
         per_slot = m.get("ctx_per_slot", CONFIG.get("ctx_per_slot", 16384))
@@ -153,7 +182,7 @@ for m in CONFIG["models"]:
         for slots in dict.fromkeys([want, max(1, want // 2)]):  # halve the slots if the KV cache does not fit
             ctx = slots * per_slot
             cmd = [server_bin, "-m", path, "-ngl", "99", "-c", str(ctx), "-np", str(slots), "-fa", "on",
-                   "--jinja", "--host", "127.0.0.1", "--port", "8080", "--no-webui"] + m.get("extra_args", [])
+                   "--jinja", "--host", "127.0.0.1", "--port", "8080"] + CONFIG.get("server_flags", ["--no-webui"])                 + m.get("extra_args", [])
             logf = open(f"/tmp/server-{tag}.log", "w")
             print("$ " + " ".join(cmd), flush=True)
             proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT)

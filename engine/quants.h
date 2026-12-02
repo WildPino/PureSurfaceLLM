@@ -14,6 +14,10 @@ typedef struct { uint16_t d; uint16_t qs[QK_K / 8]; uint8_t scales[QK_K / 32]; }
 typedef struct { uint16_t d; uint8_t qs[3 * QK_K / 8]; } block_iq3_xxs;                        // 98
 typedef struct { uint16_t d; uint8_t qs[QK4_NL / 2]; } block_iq4_nl;                           // 18
 typedef block_iq4_nl block_q4_0;  // same layout: values (q - 8) instead of a codebook
+// IQ2_KS (ik_llama.cpp): a row is an fp16 scale, then blocks of 256 weights; each 32 weights have a 5-bit scale (low 4
+// bits in scales, the 5th in extra bits 8-15, minus 16) and a choice of two 4-value tables (extra bits 0-7)
+typedef struct { uint16_t extra; uint8_t scales[QK_K / 64]; uint8_t qs[QK_K / 4]; } block_iq2_ks;  // 70
+#define IQ2_KS_ROW_META 2
 
 static inline float fp16_to_f32(uint16_t h) {
     __fp16 x;

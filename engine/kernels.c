@@ -2,7 +2,7 @@
 //
 // Activations are quantized the way ggml does it, so results match llama.cpp closely:
 //   Q8_0 and IQ4_NL weights take Q8_0 activations (blocks of 32, fp16 scale = amax / 127);
-//   Q5_K, Q6_K, IQ2_XS and IQ3_XXS weights take Q8_K activations (blocks of 256, float scale, sums per 16).
+//   Q5_K, Q6_K, IQ2_XS, IQ2_KS and IQ3_XXS weights take Q8_K activations (blocks of 256, float scale, sums per 16).
 // Each dot product accumulates integer partial sums with SDOT and applies the block scales in float.
 #include "kernels.h"
 
@@ -51,7 +51,7 @@ static void init_tables(void) {
 static int act_form(int type) {
     switch (type) {
         case PSW_Q8_0: case PSW_IQ4_NL: case PSW_Q4_0: return ACT_Q8_0;
-        case PSW_Q5_K: case PSW_Q6_K: case PSW_IQ2_XS: case PSW_IQ3_XXS: return ACT_Q8_K;
+        case PSW_Q5_K: case PSW_Q6_K: case PSW_IQ2_XS: case PSW_IQ2_KS: case PSW_IQ3_XXS: return ACT_Q8_K;
     }
     return -1;
 }
@@ -631,6 +631,111 @@ static inline __attribute__((always_inline)) void iq2xs_mt(const block_iq2_xs *w
 MT_DISPATCH(dot_iq2_xs_mt, iq2xs_mt, block_iq2_xs)
 
 // ---------------------------------------------------------------------------------------------------------------
+// IQ2_KS (ik_llama.cpp): a row is an fp16 scale and blocks of 256 weights. Each 2-bit index picks one of 4 values
+// from one of two tables (a bit per 32 weights chooses), so decoding is one table lookup per 16 weights; each 32
+// weights have a signed 5-bit integer scale. The row scale is applied once, at the end of the row.
+
+static const uint8_t bit8[8] = {1, 2, 4, 8, 16, 32, 64, 128};
+
+// the 8 scales of a block (one per 32 weights), as two vectors of int32 in weight order
+AI void iq2ks_scales(const block_iq2_ks *w, int32x4_t sc[2]) {
+    uint32_t s4;
+    memcpy(&s4, w->scales, 4);
+    const uint8x8_t b = vreinterpret_u8_u32(vdup_n_u32(s4));
+    const uint8x8_t lo = vzip1_u8(vand_u8(b, vdup_n_u8(0xf)), vshr_n_u8(b, 4));
+    const uint8x8_t hi = vand_u8(vtst_u8(vdup_n_u8((uint8_t)(w->extra >> 8)), vld1_u8(bit8)), vdup_n_u8(16));
+    const int16x8_t s = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vorr_u8(lo, hi))), vdupq_n_s16(16));
+    sc[0] = vmovl_s16(vget_low_s16(s));
+    sc[1] = vmovl_high_s16(s);
+}
+
+// the 128 weights of half h of a block (groups 4h .. 4h + 3) as 8 vectors: group 4h + k is v[2k], v[2k + 1]
+AI void iq2ks_half(const block_iq2_ks *w, int h, int8x16_t v[8]) {
+    const int8x16_t tab = vld1q_s8(iq2nl_values);
+    const uint8x16_t m3 = vdupq_n_u8(3);
+    const uint8x16_t q0 = vld1q_u8(w->qs + 32 * h), q1 = vld1q_u8(w->qs + 32 * h + 16);
+    const unsigned ex = w->extra >> (4 * h);
+#define IQ2KS_G(k, a0, a1)                                                   \
+    {                                                                        \
+        const uint8x16_t s = vdupq_n_u8((uint8_t)(((ex >> (k)) & 1) << 2)); \
+        v[2 * (k)] = vqtbl1q_s8(tab, vorrq_u8(vandq_u8(a0, m3), s));         \
+        v[2 * (k) + 1] = vqtbl1q_s8(tab, vorrq_u8(vandq_u8(a1, m3), s));     \
+    }
+    IQ2KS_G(0, q0, q1)
+    IQ2KS_G(1, vshrq_n_u8(q0, 2), vshrq_n_u8(q1, 2))
+    IQ2KS_G(2, vshrq_n_u8(q0, 4), vshrq_n_u8(q1, 4))
+    IQ2KS_G(3, vshrq_n_u8(q0, 6), vshrq_n_u8(q1, 6))
+#undef IQ2KS_G
+}
+
+// the 4 group sums of one half against its 128 activations, as one vector [g0, g1, g2, g3]
+AI int32x4_t iq2ks_half_dot(const int8x16_t v[8], const int8_t *q8) {
+    const int32x4_t z = vdupq_n_s32(0);
+    int32x4_t p[4];
+    for (int k = 0; k < 4; k++)
+        p[k] = vdotq_s32(vdotq_s32(z, v[2 * k], vld1q_s8(q8 + 32 * k)), v[2 * k + 1], vld1q_s8(q8 + 32 * k + 16));
+    return vpaddq_s32(vpaddq_s32(p[0], p[1]), vpaddq_s32(p[2], p[3]));
+}
+
+// one block: integer dot product with the scales applied, before the row scale and the activation scale
+AI int32x4_t iq2ks_block(const block_iq2_ks *w, const int8_t *q8) {
+    int32x4_t sc[2];
+    iq2ks_scales(w, sc);
+    int8x16_t v[8];
+    iq2ks_half(w, 0, v);
+    const int32x4_t isum = vmulq_s32(iq2ks_half_dot(v, q8), sc[0]);
+    iq2ks_half(w, 1, v);
+    return vmlaq_s32(isum, iq2ks_half_dot(v, q8 + 128), sc[1]);
+}
+
+AI float iq2ks_row_d(const uint8_t *row) {
+    uint16_t dh;
+    memcpy(&dh, row, 2);
+    return fp16_to_f32(dh);
+}
+
+static float dot_iq2_ks(const uint8_t *row, const block_q8_K *a, int64_t n) {
+    const block_iq2_ks *w = (const block_iq2_ks *)(row + IQ2_KS_ROW_META);
+    float32x4_t acc = vdupq_n_f32(0);
+    for (int64_t i = 0; i < n / QK_K; i++) acc = vmlaq_n_f32(acc, vcvtq_f32_s32(iq2ks_block(&w[i], a[i].qs)), a[i].d);
+    return iq2ks_row_d(row) * vaddvq_f32(acc);
+}
+
+// two rows at once: they share the activation loads
+static void dot_iq2_ks_x2(const uint8_t *r0, const uint8_t *r1, const block_q8_K *a, int64_t n, float *y) {
+    const block_iq2_ks *w0 = (const block_iq2_ks *)(r0 + IQ2_KS_ROW_META);
+    const block_iq2_ks *w1 = (const block_iq2_ks *)(r1 + IQ2_KS_ROW_META);
+    float32x4_t acc0 = vdupq_n_f32(0), acc1 = vdupq_n_f32(0);
+    for (int64_t i = 0; i < n / QK_K; i++) {
+        acc0 = vmlaq_n_f32(acc0, vcvtq_f32_s32(iq2ks_block(&w0[i], a[i].qs)), a[i].d);
+        acc1 = vmlaq_n_f32(acc1, vcvtq_f32_s32(iq2ks_block(&w1[i], a[i].qs)), a[i].d);
+    }
+    y[0] = iq2ks_row_d(r0) * vaddvq_f32(acc0);
+    y[1] = iq2ks_row_d(r1) * vaddvq_f32(acc1);
+}
+
+// against K token rows at once, with the same integer sums and float order as dot_iq2_ks
+AI void iq2ks_mt(const uint8_t *row, const uint8_t *const *acts, int64_t n, float *y, int64_t ystride, int K) {
+    const block_iq2_ks *w = (const block_iq2_ks *)(row + IQ2_KS_ROW_META);
+    float32x4_t acc[4];
+    for (int t = 0; t < K; t++) acc[t] = vdupq_n_f32(0);
+    for (int64_t i = 0; i < n / QK_K; i++) {
+        int32x4_t sc[2], isum[4];
+        int8x16_t v[8];
+        iq2ks_scales(&w[i], sc);
+        iq2ks_half(&w[i], 0, v);
+        for (int t = 0; t < K; t++) isum[t] = vmulq_s32(iq2ks_half_dot(v, ACT_K(t)[i].qs), sc[0]);
+        iq2ks_half(&w[i], 1, v);
+        for (int t = 0; t < K; t++) isum[t] = vmlaq_s32(isum[t], iq2ks_half_dot(v, ACT_K(t)[i].qs + 128), sc[1]);
+        for (int t = 0; t < K; t++) acc[t] = vmlaq_n_f32(acc[t], vcvtq_f32_s32(isum[t]), ACT_K(t)[i].d);
+    }
+    const float d = iq2ks_row_d(row);
+    for (int t = 0; t < K; t++) y[t * ystride] = d * vaddvq_f32(acc[t]);
+}
+
+MT_DISPATCH(dot_iq2_ks_mt, iq2ks_mt, uint8_t)
+
+// ---------------------------------------------------------------------------------------------------------------
 // GEMM for batches of GEMM_MIN tokens or more (prompt prefill): 4 weight rows are decoded once into int8 values with
 // integer sub-block scales and float block scales (a "panel", in per-thread memory), then multiplied with every token
 // of the batch, 4 at a time, with SMMLA (2 rows x 8 bytes times 2 tokens x 8 bytes, 32 multiply-adds per
@@ -694,6 +799,30 @@ static int panel_decode(gemm_panel *P, int r, int type, const uint8_t *row, int6
             }
             P->has_mins = 0;
             P->sc32 = 0;
+            return 1;
+        }
+        case PSW_IQ2_KS: {
+            const block_iq2_ks *w = (const block_iq2_ks *)(row + IQ2_KS_ROW_META);
+            const float d = iq2ks_row_d(row);
+            for (int64_t i = 0; i < nc / QK_K; i++, qp += 2 * QK_K) {
+                panel_d(P, i, r, d);
+                int32_t s[8];
+                int32x4_t sc[2];
+                iq2ks_scales(&w[i], sc);
+                vst1q_s32(s, sc[0]);
+                vst1q_s32(s + 4, sc[1]);
+                for (int g = 0; g < 8; g++) {
+                    panel_sc(P, i * 16 + 2 * g, r, s[g]);
+                    panel_sc(P, i * 16 + 2 * g + 1, r, s[g]);
+                }
+                for (int h = 0; h < 2; h++) {
+                    int8x16_t v[8];
+                    iq2ks_half(&w[i], h, v);
+                    for (int k = 0; k < 8; k++) put16(qp, 128 * h + 16 * k, v[k]);
+                }
+            }
+            P->has_mins = 0;
+            P->sc32 = 1;
             return 1;
         }
         case PSW_Q6_K: {
@@ -1065,6 +1194,7 @@ static inline float dot_row(int type, const uint8_t *row, const void *act, int64
         case PSW_Q5_K: return dot_q5_K((const block_q5_K *)row, act, nc);
         case PSW_Q6_K: return dot_q6_K((const block_q6_K *)row, act, nc);
         case PSW_IQ2_XS: return dot_iq2_xs((const block_iq2_xs *)row, act, nc);
+        case PSW_IQ2_KS: return dot_iq2_ks(row, act, nc);
         case PSW_IQ3_XXS: return dot_iq3_xxs((const block_iq3_xxs *)row, act, nc);
     }
     return 0.f;
@@ -1138,6 +1268,9 @@ int kernel_rows(const mv_item *it, int64_t r0, int64_t r1) {
             for (; r + 2 <= r1; r += 2, row += 2 * w->row_bytes)
                 dot_iq2_xs_x2((const block_iq2_xs *)row, (const block_iq2_xs *)(row + w->row_bytes),
                               (const block_q8_K *)acts[0], nc, y + r);
+        } else if (w->type == PSW_IQ2_KS) {
+            for (; r + 2 <= r1; r += 2, row += 2 * w->row_bytes)
+                dot_iq2_ks_x2(row, row + w->row_bytes, (const block_q8_K *)acts[0], nc, y + r);
         }
         for (; r < r1; r++, row += w->row_bytes) y[r] = dot_row(w->type, row, acts[0], nc);
         return 1;
@@ -1146,6 +1279,7 @@ int kernel_rows(const mv_item *it, int64_t r0, int64_t r1) {
     for (; r < r1; r++, row += w->row_bytes) {
         switch (w->type) {
             case PSW_IQ2_XS: dot_iq2_xs_mt((const block_iq2_xs *)row, acts, nt, nc, y + r, ldy); break;
+            case PSW_IQ2_KS: dot_iq2_ks_mt(row, acts, nt, nc, y + r, ldy); break;
             case PSW_Q5_K: dot_q5_K_mt((const block_q5_K *)row, acts, nt, nc, y + r, ldy); break;
             case PSW_Q6_K: dot_q6_K_mt((const block_q6_K *)row, acts, nt, nc, y + r, ldy); break;
             case PSW_Q8_0: dot_q8_0_mt((const block_q8_0 *)row, act, astride, nt, nc, y + r, ldy, dq); break;

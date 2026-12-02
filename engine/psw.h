@@ -29,6 +29,7 @@ enum psw_type {
     PSW_IQ2_XS = 17,
     PSW_IQ3_XXS = 18,
     PSW_IQ4_NL = 20,
+    PSW_IQ2_KS = 145,  // ik_llama.cpp's numbering; each row starts with an fp16 scale
 };
 
 typedef struct {

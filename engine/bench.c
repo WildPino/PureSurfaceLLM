@@ -83,14 +83,15 @@ void run_kernel_bench(model *m, int reps) {
     sets[1].label = "attn_q+attn_output, 30 layers";
     sets[2].label = "attn_k, 30 layers (Q6_K)";
     sets[3].label = "ffn_down dense, 30 layers (Q8_0)";
-    sets[4].label = "expert gate_up, 4 layers (IQ2_XS)";
+    sets[4].label = "expert gate_up, 4 layers (IQ2_XS/KS)";
     sets[5].label = "expert down, 4 layers (IQ4_NL)";
     for (int il = 0; il < (int)m->hp.n_layer; il++) {
         layer *L = &m->L[il];
         if (sets[1].n < 62) sets[1].w[sets[1].n++] = L->wq, sets[1].w[sets[1].n++] = L->wo;
         if (L->wk.type == 14) sets[2].w[sets[2].n++] = L->wk;
         if (L->ffn_down.type == 8) sets[3].w[sets[3].n++] = L->ffn_down;
-        if (il < 4 && L->gate_up_exps.type == 17) sets[4].w[sets[4].n++] = L->gate_up_exps;
+        if (il < 4 && (L->gate_up_exps.type == PSW_IQ2_XS || L->gate_up_exps.type == PSW_IQ2_KS))
+            sets[4].w[sets[4].n++] = L->gate_up_exps;
         if (il < 4 && L->down_exps.type == 20) sets[5].w[sets[5].n++] = L->down_exps;
     }
     for (int i = 0; i < 6; i++)
@@ -181,8 +182,8 @@ void run_gemm_bench(model *m) {
     } cases[] = {{"ffn_gate 4 rows (quantize)", &L->ffn_gate, 4, 128}, {"ffn_down 4 rows (quantize)", &L->ffn_down, 4, 128},
                  {"ffn_gate (Q5_K)", &L->ffn_gate, 0, 128}, {"wq (Q5_K)", &L->wq, 0, 128},
                  {"wk (Q6_K)", &L->wk, 0, 128}, {"ffn_down (Q8_0)", &L->ffn_down, 0, 128},
-                 {"4 experts gate_up (IQ2_XS)", &L->gate_up_exps, 4 * 2 * 704, 8},
-                 {"4 experts gate_up (IQ2_XS)", &L->gate_up_exps, 4 * 2 * 704, 32},
+                 {"4 experts gate_up", &L->gate_up_exps, 4 * 2 * 704, 8},
+                 {"4 experts gate_up", &L->gate_up_exps, 4 * 2 * 704, 32},
                  {"4 experts down (IQ4_NL)", &L->down_exps, 4 * 2816, 8},
                  {"4 experts down (IQ4_NL)", &L->down_exps, 4 * 2816, 32}};
     for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {

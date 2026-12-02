@@ -15,6 +15,7 @@ _Static_assert(sizeof(block_q6_K) == 210, "q6_K");
 _Static_assert(sizeof(block_iq2_xs) == 74, "iq2_xs");
 _Static_assert(sizeof(block_iq3_xxs) == 98, "iq3_xxs");
 _Static_assert(sizeof(block_iq4_nl) == 18, "iq4_nl");
+_Static_assert(sizeof(block_iq2_ks) == 70, "iq2_ks");
 
 int type_block_elems(int type) {
     switch (type) {
@@ -34,12 +35,15 @@ size_t type_block_bytes(int type) {
         case PSW_IQ2_XS: return sizeof(block_iq2_xs);
         case PSW_IQ3_XXS: return sizeof(block_iq3_xxs);
         case PSW_IQ4_NL: case PSW_Q4_0: return sizeof(block_iq4_nl);
+        case PSW_IQ2_KS: return sizeof(block_iq2_ks);
     }
     fprintf(stderr, "unsupported tensor type %d\n", type);
     abort();
 }
 
-size_t row_bytes(int type, int64_t n) { return (size_t)(n / type_block_elems(type)) * type_block_bytes(type); }
+size_t row_bytes(int type, int64_t n) {
+    return (size_t)(n / type_block_elems(type)) * type_block_bytes(type) + (type == PSW_IQ2_KS ? IQ2_KS_ROW_META : 0);
+}
 
 const char *type_name(int type) {
     switch (type) {
@@ -52,6 +56,7 @@ const char *type_name(int type) {
         case PSW_IQ3_XXS: return "IQ3_XXS";
         case PSW_IQ4_NL: return "IQ4_NL";
         case PSW_Q4_0: return "Q4_0";
+        case PSW_IQ2_KS: return "IQ2_KS";
     }
     return "?";
 }
@@ -182,6 +187,24 @@ static void dq_q4_0(const block_q4_0 *x, float *y, int64_t nb) {
     }
 }
 
+// src is the whole row: its fp16 scale, then the blocks
+static void dq_iq2_ks(const uint8_t *src, float *y, int64_t nb) {
+    uint16_t dh;
+    memcpy(&dh, src, 2);
+    const float d = fp16_to_f32(dh);
+    const block_iq2_ks *x = (const block_iq2_ks *)(src + IQ2_KS_ROW_META);
+    for (int64_t i = 0; i < nb; i++) {
+        const uint16_t extra = x[i].extra;
+        for (int g = 0; g < 8; g++) {  // group g of 32 weights: bits 2 (g % 4) and up of bytes 32 (g / 4) + j
+            const int ls = (((x[i].scales[g / 2] >> (4 * (g & 1))) & 0xf) | (((extra >> (8 + g)) & 1) << 4)) - 16;
+            const int8_t *v = iq2nl_values + ((extra >> g) & 1) * 4;
+            const uint8_t *qs = x[i].qs + 32 * (g / 4);
+            for (int j = 0; j < 32; j++) y[32 * g + j] = d * ls * v[(qs[j] >> (2 * (g % 4))) & 3];
+        }
+        y += QK_K;
+    }
+}
+
 void dequant_row(int type, const void *src, float *dst, int64_t n) {
     const int64_t nb = n / type_block_elems(type);
     assert(n % type_block_elems(type) == 0);
@@ -197,12 +220,25 @@ void dequant_row(int type, const void *src, float *dst, int64_t n) {
         case PSW_IQ3_XXS: dq_iq3_xxs(src, dst, nb); return;
         case PSW_IQ4_NL: dq_iq4_nl(src, dst, nb); return;
         case PSW_Q4_0: dq_q4_0(src, dst, nb); return;
+        case PSW_IQ2_KS: dq_iq2_ks(src, dst, nb); return;
     }
     fprintf(stderr, "dequant_row: unsupported type %d\n", type);
     abort();
 }
 
 float dot_row_ref(int type, const void *row, const float *x, int64_t n) {
+    if (type == PSW_IQ2_KS) {  // the row scale sits at the start: dequantize the whole row
+        float *full = (float *)malloc(n * sizeof(float));
+        dequant_row(type, row, full, n);
+        double acc = 0.0;
+        for (int64_t i = 0; i < n; i += QK_K) {
+            float s = 0.f;
+            for (int j = 0; j < QK_K; j++) s += full[i + j] * x[i + j];
+            acc += s;
+        }
+        free(full);
+        return (float)acc;
+    }
     float buf[QK_K];
     const int be = type_block_elems(type) == 1 ? QK_K : type_block_elems(type);
     const size_t bb = row_bytes(type, be);
