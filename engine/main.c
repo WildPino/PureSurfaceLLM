@@ -45,6 +45,7 @@
 #include "bench.h"
 #include "kernels.h"
 #include "gemma4.h"
+#include "tokenizer.h"
 #include "mtp.h"
 #include "ops.h"
 #include "pool.h"
@@ -73,6 +74,46 @@ static void print_token(const model *m, int t) {
             putchar(s[i]);
         }
     }
+}
+
+// the tokenizer next to the model: model.psw -> model.tok
+static const char *default_tok_path(const char *model_path) {
+    static char buf[1024];
+    snprintf(buf, sizeof buf, "%s", model_path ? model_path : "");
+    char *dot = strrchr(buf, '.');
+    if (dot && !strcmp(dot, ".psw")) strcpy(dot, ".tok");
+    return buf;
+}
+
+// --tokenize FILE: the file's text as token ids (BOS first, control tokens parsed), comma-separated on stdout
+static int run_tokenize(const char *tok_path, const char *text_path) {
+    tokenizer t;
+    if (tok_load(&t, tok_path) != 0) {
+        fprintf(stderr, "cannot load the tokenizer %s\n", tok_path);
+        return 1;
+    }
+    FILE *f = fopen(text_path, "rb");
+    if (!f) {
+        fprintf(stderr, "cannot open %s\n", text_path);
+        return 1;
+    }
+    _fseeki64(f, 0, SEEK_END);
+    const size_t n = (size_t)_ftelli64(f);
+    _fseeki64(f, 0, SEEK_SET);
+    char *text = (char *)malloc(n + 1);
+    const size_t got = fread(text, 1, n, f);
+    fclose(f);
+    int *ids = (int *)malloc(sizeof(int) * (n + 2));
+    ids[0] = t.bos;
+    const double t0 = now_s();
+    const int k = tok_encode(&t, text, got, 1, ids + 1, (int)n + 1);
+    fprintf(stderr, "%d tokens from %zu bytes in %.3f s\n", k + 1, got, now_s() - t0);
+    for (int i = 0; i <= k; i++) printf(i ? ",%d" : "%d", ids[i]);
+    printf("\n");
+    free(ids);
+    free(text);
+    tok_free(&t);
+    return 0;
 }
 
 // --warm: touch every page of the mapping once, in parallel, so that the first tokens do not pay the soft faults
@@ -179,7 +220,7 @@ static int on_logits(model *m, int p, int in, const float *logits, double dt, in
 
 int main(int argc, char **argv) {
     const char *path = NULL, *tokens = NULL, *dump_path = NULL, *mtp_path = NULL, *vocab_path = NULL, *ids_out = NULL,
-               *prompt_cache = NULL;
+               *prompt_cache = NULL, *tok_path = NULL, *tokenize_path = NULL;
     int n_gen = 0, threads = 10, ctx = 4096, ref = 0, quiet = 0, bench = 0, text = 0, n_done = 0, lock = 0, prefetch = 0, profile = 0,
         warm = 0, reps = 1, batch = 0, batch_check = 0, n_draft = 3, mtp_log = 0, verify_bench = 0, ab = 0, draft_n = 0, ab_batch = 0, ab_tile8 = 0, ab_att = 0;
     float p_min = 0.85f;  // P3.2: K = 3, P = 0.85 is the fastest setting measured
@@ -229,6 +270,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--draft-n")) draft_n = atoi(v), i++;
         else if (!strcmp(a, "--ids-out")) ids_out = v, i++;
         else if (!strcmp(a, "--prompt-cache")) prompt_cache = v, i++;
+        else if (!strcmp(a, "--tok")) tok_path = v, i++;
+        else if (!strcmp(a, "--tokenize")) tokenize_path = v, i++;
         else if (!strcmp(a, "--no-gemm")) kernel_set_gemm(0);
         else if (!strcmp(a, "--no-tile8")) kernel_set_tile8(0);
         else if (!strcmp(a, "--no-qk-mmla")) model_set_qk_mmla(0);
@@ -243,6 +286,7 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
+    if (tokenize_path) return run_tokenize(tok_path ? tok_path : default_tok_path(path), tokenize_path);
     if (!path || (!tokens && !bench)) {
         fprintf(stderr, "usage: psl -m model.psw --tokens 2,105,... [-n gen] [-t threads] [--ctx n] [--dump f] [--ref]\n");
         return 1;
