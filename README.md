@@ -3,7 +3,7 @@
 A **smart** local LLM with 32k context and a runtime written and tuned for **one** machine only: Surface Pro 11,
 Snapdragon X Plus X1P-64-100, 16 GB unified LPDDR5x. Portability is an explicit non-goal.
 
-## Status: Phase 5 — own engine on Gemma 4 26B-A4B (UD-Q2_K_XL): decode with MTP ×1.58 llama.cpp (G3 awaiting sign-off), prefill ×3.08 llama.cpp; 32k context with an 8-bit KV cache (decode at 32k 92% of empty context); OpenAI-compatible server
+## Status: Phase 5 — own engine on Gemma 4 26B-A4B (UD-Q2_K_XL): decode with MTP ×1.86 llama.cpp cool, ×1.58 hot (G3 awaiting sign-off); prefill ×3.09 llama.cpp; 32k context with an 8-bit KV cache (TTFT 320 s, decode at 32k 81–92% of empty context); OpenAI-compatible server. Gate G5 (a week of daily use) open. Summary: [docs/06-report.md](docs/06-report.md)
 
 | Document | Contents |
 |---|---|
@@ -12,6 +12,7 @@ Snapdragon X Plus X1P-64-100, 16 GB unified LPDDR5x. Portability is an explicit 
 | [docs/03-kernels.md](docs/03-kernels.md) | runtime architecture, kernels, CPU/GPU/NPU |
 | [docs/04-plan.md](docs/04-plan.md) | phases, validation gates, Kaggle budget, risks |
 | [docs/05-runtime.md](docs/05-runtime.md) | Gemma 4 26B-A4B forward pass, per-token byte budget, engine plan |
+| [docs/06-report.md](docs/06-report.md) | final report: baseline → v0 → MTP → prefill → 32k, quality at every step, gates |
 
 ## Running the engine
 
@@ -45,11 +46,12 @@ build\psl.exe -m models\gemma-4-26B-A4B-it-UD-Q2_K_XL.psw --ctx 32768 --serve 80
   of the last conversation reused for the next turn. `--prompt-cache FILE` keeps a prompt's KV state on disk.
 - Measuring: `psl -m model.psw --tokens-file ids.txt -n 128 -q -r 6 --profile` runs prompt + generation six times in one
   process and prints the time per phase; `psl -m model.psw --bench` prints the kernel throughput per weight type.
-  Current numbers are in [bench/RESULTS.md](bench/RESULTS.md).
+  Current numbers are in [bench/RESULTS.md](bench/RESULTS.md); `python tools/final_bench.py` re-measures every gate
+  number in one run (about an hour, `--only G3` for one step).
 
 ## In short
 
-Two candidates, to be compared with real measurements (Phases 0–1):
+Two candidates were compared with real measurements (Phases 0–1); gate G1 chose Gemma 4 26B-A4B:
 
 - **Ternary Bonsai 2.5 27B**: ternary, 5.9 GB, the smartest option. Kernels to write: ternary GEMV on NEON plus a
   Hadamard transform. Nothing optimized exists for ARM CPUs today.

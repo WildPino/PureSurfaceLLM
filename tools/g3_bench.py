@@ -6,7 +6,11 @@ cool) cannot be compared with a later run. Each round instead runs, back to back
 2. psl on one chat prompt with --ab (plain, MTP, plain, MTP; the first pair is a warm-up), 256 tokens, MTP with the
    default 3 drafts / p 0.85 and the 32k draft vocabulary.
 
-    python tools/g3_bench.py [--rounds 10] [--llama C:/Develop/ext/llama.cpp/build/bin/llama-bench.exe]
+    python tools/g3_bench.py [--rounds 10] [--cool 90] [--llama C:/Develop/ext/llama.cpp/build/bin/llama-bench.exe]
+
+With --cool S each engine starts after S seconds of idle time and the order alternates from round to round, so that
+both are measured from the same (cool) state: without it, a short llama-bench run can stay cool while the longer psl
+run that follows heats the machine (bench/RESULTS.md, P5.2).
 
 Prints one line per round and the mean ratios. The psl outputs must be identical with and without MTP.
 """
@@ -16,6 +20,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -53,6 +58,7 @@ def main():
     ap.add_argument("--llama", default="C:/Develop/ext/llama.cpp/build/bin/llama-bench.exe")
     ap.add_argument("--llama-threads", type=int, default=8)
     ap.add_argument("--threads", type=int, default=10)
+    ap.add_argument("--cool", type=float, default=0)
     args = ap.parse_args()
     tmp = tempfile.mkdtemp()
     ids = []
@@ -64,8 +70,11 @@ def main():
     r_plain, r_mtp = [], []
     for r in range(args.rounds):
         k = r % len(PROMPTS)
-        lt = llama_tg(args.llama, args.llama_threads)
-        plain, mtp = psl_ab(ids[k], args.threads)
+        res = {}
+        for eng in (("llama", "psl") if r % 2 == 0 or not args.cool else ("psl", "llama")):
+            time.sleep(args.cool)
+            res[eng] = llama_tg(args.llama, args.llama_threads) if eng == "llama" else psl_ab(ids[k], args.threads)
+        lt, (plain, mtp) = res["llama"], res["psl"]
         r_plain.append(plain / lt)
         r_mtp.append(mtp / lt)
         print(f"| {r + 1} | {PROMPTS[k][:40]}… | {lt:.1f} | {plain:.1f} | {mtp:.1f} | ×{mtp / lt:.2f} |", flush=True)

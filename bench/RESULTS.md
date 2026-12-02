@@ -827,3 +827,56 @@ they are the top token).
 
 A follow-up turn re-runs the previous answer: the template writes earlier model turns without the empty thought
 channel that ends the generation prompt, so the shared prefix stops there.
+
+### P5.2 — Final numbers from one script (2026-12-02)
+
+`tools/final_bench.py` runs every gate measurement in one go: tokenizer, G2 agreement, G3 decode, G4 prefill and
+G4 long context (`--only` picks steps). Summaries in `bench/raw/final-*.md`.
+
+**Tokenizer.** The 6 documents of `docs/` and the README (13,138 tokens): ids identical to llama.cpp's.
+
+**G2, correctness.** The 722-position generated sequence of P2.1, top-1 agreement with llama.cpp FA:
+
+| Comparison | All positions | Margin > 0.5 | Margin > 1 | Margin > 2 |
+|---|---:|---:|---:|---:|
+| llama.cpp no-FA (noise floor) | 97.8% (706) | 99.0% (688/695) | 99.4% | 99.8% |
+| **psl** (8-bit KV cache) | **97.5%** (704) | **98.9%** (687/695) | **99.3%** | **99.5%** |
+
+Two positions fewer than the noise floor overall and one fewer above margin 0.5, where psl is now just under the 99%
+of the criterion proposed in P2.1 (llama.cpp's own no-FA run: 98.99%). llama.cpp's reference depends on its thread
+count: a first run of the script let `llama-dump` use its default thread count, and on that reference psl scored
+96.7% while its own output had not changed. The script now uses 8 threads, as P2.1.
+
+**G3, decode, cool.** `tools/g3_bench.py --cool 90`: each engine starts after 90 s idle, and the order alternates
+from round to round. The first run of the script did neither: llama.cpp's short `llama-bench` ran on a cool machine
+and psl's longer run, straight after, on a hot one, which gave ×0.80 plain and ×1.14 MTP. The build of P4.2
+(`c6945e8`) gave the same speeds as the current one in that setting, so that was the thermal state, not a regression.
+
+| Round | Prompt | llama.cpp tg128 | psl plain | psl MTP | MTP / llama.cpp |
+|---:|---|---:|---:|---:|---:|
+| 1 | Spiegami in modo semplice come funziona la fotosintesi. | 23.3 | 33.1 | 40.9 | ×1.75 |
+| 2 | Scrivi una breve email al mio capo… | 23.0 | 33.3 | 41.0 | ×1.78 |
+| 3 | Write a Python function that reads a CSV file… | 23.5 | 33.4 | 50.5 | ×2.15 |
+| 4 | Quali sono le differenze principali tra TCP e UDP?… | 23.7 | 33.3 | 41.6 | ×1.75 |
+| | **mean** | | **×1.42** | | **×1.86** |
+
+MTP output identical to plain decoding in every round. With P3.5 (hot, ×1.58 with MTP, ×1.01 plain), psl with MTP is
+above 1.5× llama.cpp in both thermal states; plain decode leads by 42% cool and ties hot.
+
+**G4, prefill.** Same method as P4.2, 4 rounds: llama.cpp pp512 74.6–75.0 t/s, psl 226–239 t/s (mean 231); **×3.09** (×3.04–3.20).
+
+**G4, long context.** A 31,442-token prompt made of the repo's own documents and engine source: **TTFT 320 s**
+(98.2 t/s; 318 s in the first run). Its KV state is then saved (`--prompt-cache`), and decode at 32k (state reloaded)
+alternates with decode after a 20-token prompt, 60 s idle before each, 128 tokens, warm second repetition:
+
+| Round | Decode at 32k (t/s) | Empty context (t/s) | Ratio |
+|---:|---:|---:|---:|
+| 1 | 25.8 | 29.1 | 89% |
+| 2 | 25.4 | 32.0 | 79% |
+| 3 | 25.9 | 33.8 | 77% |
+| | **25.7** | **31.7** | **81%** |
+
+Cool, decode at 32k is 81% of empty context; hot it was 92% (P4.4). Cool, the weights stream at full bandwidth, so the
+~9 ms of attention at 32k (P4.4) weigh more against a ~31 ms step. The first run of the script measured the two
+decodes once each, back to back after the prefill, and got 69% (10.7 vs 15.5 t/s): the empty-context run landed in a
+faster moment of the oscillating hot regime (P3.3). Alternating rounds remove that.

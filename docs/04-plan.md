@@ -77,7 +77,7 @@ llama.cpp (+15%), 57% of the bandwidth. The restated criterion needs sign-off.
 output identical to non-speculative decoding (greedy) or statistically equivalent (sampling).
 
 **Status 2026-12-02** ([bench/RESULTS.md](../bench/RESULTS.md), P3.1–P3.5): output identical with MTP on every run;
-×1.58 over stock llama.cpp measured in the same thermal state. Under sustained load the memory bandwidth halves
+×1.58 over stock llama.cpp measured in the same thermal state (hot), ×1.86 cool (P5.2). Under sustained load the memory bandwidth halves
 (P3.3), so speeds from different thermal states differ by up to 2×: cool, psl with MTP decodes at ~40 t/s (×1.8 the
 G0 number), in the steady state of continuous generation at 24.7 t/s (×1.11). Proposed reading of the gate: same
 thermal state. Awaiting sign-off.
@@ -96,15 +96,20 @@ context.
 
 **Status 2026-12-02** ([bench/RESULTS.md](../bench/RESULTS.md), P4.1–P4.4): prefill met, ×3.08 stock llama.cpp in
 the same thermal state and ×2.73 the cool baseline number (212 vs 77.6 t/s). 32k prompt: TTFT 339 s (93 t/s). Plain
-decode at 32k is 92% of decode at empty context, same thermal state: met. Prefix cache done (P4.5: a 3.2k-token
+decode at 32k is 92% of decode at empty context, same thermal state: met (81% cool, P5.2). Prefix cache done (P4.5: a 3.2k-token
 document re-asked in 2.0 s instead of 23.6). MTP at 32k gains little over plain decoding (12.7 vs 11.6 t/s).
 
 ## Phase 5 — Real use and wrap-up (days 22–28)
 
 - [x] HTTP server with a `/v1/chat/completions` API (streaming), chat template, tool calling (P5.1).
-- [ ] Final report: table baseline → v0 → MTP → prefill, with quality at every step.
+- [x] Final report: table baseline → v0 → MTP → prefill, with quality at every step ([06-report.md](06-report.md)).
+- [x] One script for the final numbers: `tools/final_bench.py` (P5.2).
 
 **Gate G5**: one week of daily use with no crashes; final numbers reproducible with a single script.
+
+**Status 2026-12-02** ([bench/RESULTS.md](../bench/RESULTS.md), P5.2): the script reproduces every gate number in
+about an hour: G2 top-1 97.5% (llama.cpp's own 97.8%), G3 ×1.86 llama.cpp with MTP cool (×1.58 hot), G4 prefill
+×3.09, 32k TTFT 320 s, decode at 32k 81% of empty context cool (92% hot). The week of daily use is open.
 
 ## Phase 6 — Only if time allows
 
