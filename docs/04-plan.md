@@ -47,14 +47,22 @@ Phase 1: the REAP / lighter-mix evals and the on-device paging check, which pick
 
 ## Phase 2 — Runtime v0: correct CPU decode (days 5–11)
 
-- [ ] GGUF → `.psw` converter: layout reordered for the chosen kernels, chunks ≤128 MB, mmap.
-- [ ] Single-model C/C++ engine: embedding, RMSNorm, the model's attention/linear-attention blocks, FFN/MoE, `lm_head`,
-      sampling. The tokenizer is reused (llama.cpp or `tokenizers`), not rewritten.
-- [ ] Layer-by-layer verification against llama.cpp/HF (tensor dumps, tolerances).
-- [ ] GEMV kernels, fusions, persistent thread pool, large pages.
+- [x] GGUF → `.psw` converter (`tools/psw_convert.py`): always-read tensors in one region, experts in another, mmap.
+      Blocks are copied as they are; row interleaving is left for when a kernel needs it.
+- [x] Single-model C engine (`engine/`): embedding, RMSNorm, sliding-window and global attention, dense MLP + MoE,
+      LM head with softcap, greedy decoding. The tokenizer is llama.cpp's (vocabulary only).
+- [x] Layer-by-layer verification against llama.cpp (`tools/llama-dump`, `tools/compare_dump.py`, `tools/g2_agree.py`).
+- [x] NEON GEMV kernels for every type of the mix, persistent spinning thread pool, byte-balanced work split,
+      flash-decoding attention. Not done: large pages (need a privilege the user would have to grant), fusions.
 
 **Gate G2**: top-1 agreement ≥ 99% with llama.cpp on the same weights; decode **≥ the llama.cpp baseline**, aiming at
 ≥ 85% of the bandwidth measured in G0.
+
+**Status 2026-12-02** ([bench/RESULTS.md](../bench/RESULTS.md), P2.1–P2.2): llama.cpp agrees with itself (flash
+attention on vs off) on only 97.8% of positions of generated text and 75% of human text, so "≥ 99%" cannot be met by
+any implementation. Proposed restatement: top-1 agreement at least llama.cpp's own FA / no-FA agreement, and ≥ 99% on
+positions where the top-two margin is > 0.5. psl meets it (97.6% / 99.3%). Decode is 25.4 t/s warm against 22.2 for
+llama.cpp (+15%), 57% of the bandwidth. The restated criterion needs sign-off.
 
 ## Phase 3 — Decode multipliers (days 10–16)
 

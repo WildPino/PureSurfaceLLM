@@ -13,6 +13,23 @@ Snapdragon X Plus X1P-64-100, 16 GB unified LPDDR5x. Portability is an explicit 
 | [docs/04-plan.md](docs/04-plan.md) | phases, validation gates, Kaggle budget, risks |
 | [docs/05-runtime.md](docs/05-runtime.md) | Gemma 4 26B-A4B forward pass, per-token byte budget, engine plan |
 
+## Running the engine (Phase 2, work in progress)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File build.ps1 all          # build\psl.exe and build\llama-dump.exe
+$env:PYTHONPATH = "C:\Develop\ext\llama.cpp\gguf-py"
+python tools\psw_convert.py models\gemma-4-26B-A4B-it-UD-Q2_K_XL.gguf models\gemma-4-26B-A4B-it-UD-Q2_K_XL.psw
+powershell -File tools\psl.ps1 -Prompt "What is the capital of Italy?" -N 256
+```
+
+- `engine/`: the C engine (`psl.exe`): `.psw` loader, Gemma 4 forward pass, NEON kernels, thread pool.
+- `tools/llama-dump`: runs llama.cpp as the reference and dumps every intermediate tensor; `tools/compare_dump.py`
+  and `tools/g2_agree.py` compare it with the engine (gate G2).
+- The tokenizer is llama.cpp's (vocabulary only, read from the GGUF); the engine itself works on token ids.
+- Measuring: `psl -m model.psw --tokens-file ids.txt -n 128 -q -r 6 --profile` runs prompt + generation six times in one
+  process and prints the time per phase; `psl -m model.psw --bench` prints the kernel throughput per weight type.
+  Current numbers are in [bench/RESULTS.md](bench/RESULTS.md) (P2.1–P2.2).
+
 ## In short
 
 Two candidates, to be compared with real measurements (Phases 0–1):

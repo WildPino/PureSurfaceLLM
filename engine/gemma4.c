@@ -1,5 +1,6 @@
 #include "gemma4.h"
 
+#include <arm_neon.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,6 +8,8 @@
 #include "ops.h"
 #include "pool.h"
 #include "quants.h"
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 
 // ---------------------------------------------------------------------------------------------------------------
 // loading
@@ -87,7 +90,7 @@ int model_load(model *m, const char *path, int max_ctx) {
         F(pre_ffw_norm_2, "pre_ffw_norm_2.weight");
         F(post_ffw_norm_2, "post_ffw_norm_2.weight");
         F(post_ffw_norm, "post_ffw_norm.weight");
-        F(router, "ffn_gate_inp.weight");
+        W(router, "ffn_gate_inp.weight", 0);
         F(router_scale, "ffn_gate_inp.scale");
         W(gate_up_exps, "ffn_gate_up_exps.weight", 0);
         W(down_exps, "ffn_down_exps.weight", 0);
@@ -102,8 +105,9 @@ int model_load(model *m, const char *path, int max_ctx) {
         L->head_dim = (int)(L->swa ? hp->head_dim_swa : hp->head_dim_full);
         L->kv_len = L->swa ? (int)hp->swa_window : max_ctx;
         if (L->kv_len > max_ctx) L->kv_len = max_ctx;
-        L->k_cache = alloc_f32((size_t)L->kv_len * L->n_kv * L->head_dim);
-        L->v_cache = alloc_f32((size_t)L->kv_len * L->n_kv * L->head_dim);
+        const size_t kv_n = (size_t)L->kv_len * L->n_kv * L->head_dim;
+        L->k_cache = (uint16_t *)alloc_f32((kv_n + 1) / 2);
+        L->v_cache = (uint16_t *)alloc_f32((kv_n + 1) / 2);
     }
 
     const size_t E = hp->n_embd, HQ = (size_t)hp->n_head * hp->head_dim_full;
@@ -175,50 +179,181 @@ static void dump(model *m, const char *name, int il, const float *d, int64_t ne0
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// attention (one token against the cache), parallel over query heads
+// attention (one token against the cache), flash-decoding style: a task is one KV head and one block of cache slots,
+// it reads every K and V row once for all the query heads that share the KV head, and keeps a partial softmax
+// (max, sum, weighted V) that the caller merges. The slots in use are 0 .. n_pos-1 (the order does not matter for
+// the softmax): the sliding-window ring holds exactly the last kv_len positions.
+
+#define ATT_MAX_TASKS 128
+#define ATT_MAX_GROUP 16
+
+static float att_o[ATT_MAX_TASKS][ATT_MAX_GROUP][512];
+static float att_m[ATT_MAX_TASKS][ATT_MAX_GROUP], att_l[ATT_MAX_TASKS][ATT_MAX_GROUP];
 
 typedef struct {
     const layer *L;
-    const float *q;
-    float *out;
-    int n_head, pos;
+    const float *q;  // [n_head][hd], already rounded to f16 precision
+    int n_head, n_pos, n_blocks, block;
 } attn_job;
+
+// Scores of P consecutive cache rows against the G query heads of one KV head: s[g * ld + t] = q_g . k_t.
+// P * G = 8 dot products run side by side, two accumulators each, so the FMAs are not latency bound.
+static inline __attribute__((always_inline)) void att_scores(const float *q, const uint16_t *k, size_t k_stride,
+                                                              int hd, int P, int G, float *s, int ld) {
+    float32x4_t acc[8][2];
+    for (int i = 0; i < P * G; i++) acc[i][0] = acc[i][1] = vdupq_n_f32(0);
+    for (int i = 0; i < hd; i += 8) {
+        for (int p = 0; p < P; p++) {
+            const float16x8_t h = vreinterpretq_f16_u16(vld1q_u16(k + p * k_stride + i));
+            const float32x4_t k0 = vcvt_f32_f16(vget_low_f16(h)), k1 = vcvt_high_f32_f16(h);
+            for (int g = 0; g < G; g++) {
+                acc[p * G + g][0] = vfmaq_f32(acc[p * G + g][0], vld1q_f32(q + (size_t)g * hd + i), k0);
+                acc[p * G + g][1] = vfmaq_f32(acc[p * G + g][1], vld1q_f32(q + (size_t)g * hd + i + 4), k1);
+            }
+        }
+    }
+    for (int p = 0; p < P; p++)
+        for (int g = 0; g < G; g++) s[g * ld + p] = vaddvq_f32(vaddq_f32(acc[p * G + g][0], acc[p * G + g][1]));
+}
+
+// o_g[c0 .. c0 + C) = sum over t of w_g[t] * v_t[c0 .. c0 + C), for the G heads, with the outputs kept in registers
+static inline __attribute__((always_inline)) void att_values(const uint16_t *v, size_t v_stride, int nt, const float *w,
+                                                              int ld, int G, int C, int c0, float *o, int hd) {
+    float32x4_t acc[16];
+    for (int i = 0; i < G * C / 4; i++) acc[i] = vdupq_n_f32(0);
+    for (int t = 0; t < nt; t++) {
+        const uint16_t *vt = v + t * v_stride + c0;
+        float32x4_t vf[8];
+        for (int c = 0; c < C / 8; c++) {
+            const float16x8_t h = vreinterpretq_f16_u16(vld1q_u16(vt + 8 * c));
+            vf[2 * c] = vcvt_f32_f16(vget_low_f16(h));
+            vf[2 * c + 1] = vcvt_high_f32_f16(h);
+        }
+        for (int g = 0; g < G; g++) {
+            const float wg = w[g * ld + t];
+            for (int c = 0; c < C / 4; c++) acc[g * (C / 4) + c] = vfmaq_n_f32(acc[g * (C / 4) + c], vf[c], wg);
+        }
+    }
+    for (int g = 0; g < G; g++)
+        for (int c = 0; c < C / 4; c++) vst1q_f32(o + (size_t)g * 512 + c0 + 4 * c, acc[g * (C / 4) + c]);
+    (void)hd;
+}
 
 static void attn_worker(void *arg, int ith, int nth) {
     const attn_job *j = arg;
     const layer *L = j->L;
     const int hd = L->head_dim, n_kv = L->n_kv, group = j->n_head / n_kv;
-    // positions in the cache: the last min(pos + 1, kv_len) tokens
-    const int n_pos = j->pos + 1 < L->kv_len ? j->pos + 1 : L->kv_len;
-    float *scores = (float *)_alloca(sizeof(float) * n_pos);
-    for (int hq = ith; hq < j->n_head; hq += nth) {
-        const int hk = hq / group;
-        const float *q = j->q + (size_t)hq * hd;
-        float mx = -INFINITY;
-        for (int t = 0; t < n_pos; t++) {
-            const int p = j->pos - t;  // absolute position
-            const int slot = L->swa ? p % L->kv_len : p;
-            const float *k = L->k_cache + ((size_t)slot * n_kv + hk) * hd;
-            const float s = vec_dot_f32(q, k, hd);  // attention scale is 1 (q_norm and k_norm take its place)
-            scores[t] = s;
-            if (s > mx) mx = s;
+    const size_t stride = (size_t)n_kv * hd;  // between consecutive cache rows of one KV head
+    float *s = (float *)_alloca(sizeof(float) * group * (j->block + 4));
+    for (int task = ith; task < n_kv * j->n_blocks; task += nth) {
+        const int hk = task / j->n_blocks, b = task % j->n_blocks;
+        const int t0 = b * j->block, t1 = t0 + j->block < j->n_pos ? t0 + j->block : j->n_pos;
+        const int nt = t1 - t0, ld = nt + 4;
+        const float *q = j->q + (size_t)hk * group * hd;
+        const uint16_t *k = L->k_cache + (size_t)t0 * stride + (size_t)hk * hd;
+        const uint16_t *v = L->v_cache + (size_t)t0 * stride + (size_t)hk * hd;
+        // scores (attention scale is 1: q_norm and k_norm take its place)
+        int t = 0;
+        if (group == 2) {
+            for (; t + 4 <= nt; t += 4) att_scores(q, k + t * stride, stride, hd, 4, 2, s + t, ld);
+            for (; t < nt; t++) att_scores(q, k + t * stride, stride, hd, 1, 2, s + t, ld);
+        } else if (group == 8) {
+            for (; t < nt; t++) att_scores(q, k + t * stride, stride, hd, 1, 8, s + t, ld);
+        } else {
+            for (; t < nt; t++)
+                for (int g = 0; g < group; g++) s[g * ld + t] = vec_dot_f32_f16(q + (size_t)g * hd, k + t * stride, hd);
         }
-        double sum = 0.0;
-        for (int t = 0; t < n_pos; t++) {
-            scores[t] = expf(scores[t] - mx);
-            sum += scores[t];
+        // partial softmax of the block
+        for (int g = 0; g < group; g++) {
+            float *sg = s + (size_t)g * ld, mx = -INFINITY;
+            for (t = 0; t < nt; t++) mx = sg[t] > mx ? sg[t] : mx;
+            double sum = 0;
+            for (t = 0; t < nt; t++) sum += (sg[t] = expf(sg[t] - mx));
+            att_m[task][g] = mx;
+            att_l[task][g] = (float)sum;
         }
-        const float inv = (float)(1.0 / sum);
-        float *o = j->out + (size_t)hq * hd;
-        memset(o, 0, sizeof(float) * hd);
-        for (int t = 0; t < n_pos; t++) {
-            const int p = j->pos - t;
-            const int slot = L->swa ? p % L->kv_len : p;
-            const float *v = L->v_cache + ((size_t)slot * n_kv + hk) * hd;
-            vec_mad_f32(o, v, scores[t] * inv, hd);
+        // weighted sum of the values
+        float *o = att_o[task][0];
+        if (group == 2) {
+            for (int c0 = 0; c0 < hd; c0 += 32) att_values(v, stride, nt, s, ld, 2, 32, c0, o, hd);
+        } else if (group == 8) {
+            for (int c0 = 0; c0 < hd; c0 += 8) att_values(v, stride, nt, s, ld, 8, 8, c0, o, hd);
+        } else {
+            for (int g = 0; g < group; g++) memset(att_o[task][g], 0, sizeof(float) * hd);
+            for (t = 0; t < nt; t++)
+                for (int g = 0; g < group; g++) vec_mad_f16(att_o[task][g], v + t * stride, s[g * ld + t], hd);
         }
     }
 }
+
+static void prof_add(int k);
+
+static void attention(model *m, const layer *L, int pos) {
+    const int hd = L->head_dim, n_kv = L->n_kv, nh = (int)m->hp.n_head, group = nh / n_kv;
+    const int n_pos = pos + 1 < L->kv_len ? pos + 1 : L->kv_len;
+    // enough tasks to keep every thread busy, blocks of at least 64 slots
+    int n_blocks = (2 * pool_size() + n_kv - 1) / n_kv;
+    if (n_blocks > (n_pos + 63) / 64) n_blocks = (n_pos + 63) / 64;
+    if (n_blocks < 1) n_blocks = 1;
+    if (n_blocks * n_kv > ATT_MAX_TASKS) n_blocks = ATT_MAX_TASKS / n_kv;
+    const int block = (n_pos + n_blocks - 1) / n_blocks;
+    // Q is rounded to f16 like the K cache, as llama.cpp does for the QK product
+    static float q16[ATT_MAX_GROUP * 16 * 512];
+    for (int i = 0; i < nh * hd; i++) q16[i] = (float)(__fp16)m->q[i];
+    attn_job aj = {L, q16, nh, n_pos, n_blocks, block};
+    prof_add(1);
+    pool_run(attn_worker, &aj);
+    prof_add(2);
+    for (int hq = 0; hq < nh; hq++) {
+        const int hk = hq / group, g = hq % group;
+        float M = -INFINITY;
+        for (int b = 0; b < n_blocks; b++) M = att_m[hk * n_blocks + b][g] > M ? att_m[hk * n_blocks + b][g] : M;
+        float *o = m->att + (size_t)hq * hd, Lsum = 0;
+        memset(o, 0, sizeof(float) * hd);
+        for (int b = 0; b < n_blocks; b++) {
+            const int task = hk * n_blocks + b;
+            const float w = expf(att_m[task][g] - M);
+            Lsum += att_l[task][g] * w;
+            vec_mad_f32(o, att_o[task][g], w, hd);
+        }
+        vec_scale(o, 1.0f / Lsum, hd);
+    }
+    prof_add(7);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// profiling: time per phase of the forward pass, accumulated over calls
+
+static double prof_acc[16];
+static LARGE_INTEGER prof_last, prof_freq;
+
+static void prof_mark(void) {
+    if (!prof_freq.QuadPart) QueryPerformanceFrequency(&prof_freq);
+    QueryPerformanceCounter(&prof_last);
+}
+
+static void prof_add(int k) {
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    prof_acc[k] += (double)(t.QuadPart - prof_last.QuadPart) / (double)prof_freq.QuadPart;
+    prof_last = t;
+}
+#define PROF(k) prof_add(k)
+
+void model_profile_print(int n_tokens) {
+    static const char *names[16] = {"qkv matvec", "qk norm, rope, kv write", "attention", "attn output matvec",
+                                    "router matvec", "softmax, top-k, prefetch", "gate/up matvec (dense+experts)",
+                                    "attention merge", "geglu + down matvec", "norms, residual", "LM head", "embedding"};
+    double total = 0;
+    for (int k = 0; k < 16; k++) total += prof_acc[k];
+    fprintf(stderr, "profile over %d tokens (%.2f ms per token):\n", n_tokens, total * 1e3 / n_tokens);
+    for (int k = 0; k < 16; k++)
+        if (prof_acc[k] > 0)
+            fprintf(stderr, "  %-32s %7.2f ms  %5.1f%%\n", names[k], prof_acc[k] * 1e3 / n_tokens,
+                    100 * prof_acc[k] / total);
+}
+
+void model_profile_reset(void) { memset(prof_acc, 0, sizeof prof_acc); }
 
 // ---------------------------------------------------------------------------------------------------------------
 // forward
@@ -241,11 +376,13 @@ const float *model_forward(model *m, int token, int pos) {
     const int E = (int)hp->n_embd;
     const float eps = hp->rms_eps;
     g_pos = pos;
+    prof_mark();
 
     // embedding, scaled by sqrt(n_embd)
     dequant_row(m->tok_embd.type, m->tok_embd.data + (size_t)token * m->tok_embd.row_bytes, m->x, E);
     vec_scale(m->x, sqrtf((float)E), E);
     dump(m, "inp_scaled", -1, m->x, E, 1);
+    PROF(11);
 
     for (int il = 0; il < (int)hp->n_layer; il++) {
         layer *L = &m->L[il];
@@ -257,6 +394,7 @@ const float *model_forward(model *m, int token, int pos) {
         {
             mv_item it[3] = {{&L->wq, m->h, m->q}, {&L->wk, m->h, m->k}, {&L->wv, m->h, m->v}};
             matvec_multi(it, L->wv.data ? 3 : 2);
+            PROF(0);
         }
         dump(m, "Qcur", il, m->q, (int64_t)hd * nh, 1);
         if (!L->wv.data) memcpy(m->v, m->k, sizeof(float) * hd * nkv);  // global layers: V comes from K
@@ -276,14 +414,14 @@ const float *model_forward(model *m, int token, int pos) {
         dump(m, "Kcur_pos", il, m->k, hd, nkv);
 
         const int slot = L->swa ? pos % L->kv_len : pos;
-        memcpy(L->k_cache + (size_t)slot * nkv * hd, m->k, sizeof(float) * nkv * hd);
-        memcpy(L->v_cache + (size_t)slot * nkv * hd, m->v, sizeof(float) * nkv * hd);
-        attn_job aj = {L, m->q, m->att, nh, pos};
-        pool_run(attn_worker, &aj);
+        f32_to_f16_row(L->k_cache + (size_t)slot * nkv * hd, m->k, nkv * hd);
+        f32_to_f16_row(L->v_cache + (size_t)slot * nkv * hd, m->v, nkv * hd);
+        attention(m, L, pos);  // adds its own phases
         dump(m, "kqv_out", il, m->att, (int64_t)hd * nh, 1);
         {
             mv_item it = {&L->wo, m->att, m->a};
             matvec_multi(&it, 1);
+            PROF(3);
         }
         rmsnorm(m->a, m->a, L->post_attn_norm, E, eps);
         dump(m, "attn_post_norm", il, m->a, E, 1);
@@ -295,7 +433,11 @@ const float *model_forward(model *m, int token, int pos) {
         const float rs = 1.0f / sqrtf((float)E);
         for (int i = 0; i < E; i++) m->router_in[i] *= rs * L->router_scale[i];
         const int n_exp = (int)hp->n_expert, n_used = (int)hp->n_expert_used, n_ffe = (int)hp->n_ff_exp;
-        for (int e = 0; e < n_exp; e++) m->router_logits[e] = vec_dot_f32(L->router + (size_t)e * E, m->router_in, E);
+        {
+            mv_item it = {&L->router, m->router_in, m->router_logits};
+            matvec_multi(&it, 1);
+            PROF(4);
+        }
         dump(m, "ffn_moe_logits", il, m->router_logits, n_exp, 1);
         float probs[256];
         memcpy(probs, m->router_logits, sizeof(float) * n_exp);
@@ -303,6 +445,17 @@ const float *model_forward(model *m, int token, int pos) {
         dump(m, "ffn_moe_probs", il, probs, n_exp, 1);
         int idx[16];
         top_k(probs, n_exp, n_used, idx);
+        PROF(5);
+        if (m->prefetch) {
+            // ask the OS to bring the selected experts in while the dense MLP runs
+            WIN32_MEMORY_RANGE_ENTRY ranges[32];
+            const size_t gu = (size_t)2 * n_ffe * L->gate_up_exps.row_bytes, dn = (size_t)E * L->down_exps.row_bytes;
+            for (int i = 0; i < n_used; i++) {
+                ranges[2 * i] = (WIN32_MEMORY_RANGE_ENTRY){(PVOID)(L->gate_up_exps.data + idx[i] * gu), gu};
+                ranges[2 * i + 1] = (WIN32_MEMORY_RANGE_ENTRY){(PVOID)(L->down_exps.data + idx[i] * dn), dn};
+            }
+            PrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR)(2 * n_used), ranges, 0);
+        }
         float w[16], wsum = 0.f;
         for (int i = 0; i < n_used; i++) wsum += (w[i] = probs[idx[i]]);
         for (int i = 0; i < n_used; i++) w[i] /= wsum;
@@ -325,6 +478,7 @@ const float *model_forward(model *m, int token, int pos) {
             it[n_it++] = (mv_item){&eg[i], m->moe_in, m->eg + (size_t)i * 2 * n_ffe};
         }
         matvec_multi(it, n_it);
+        PROF(6);
         dump(m, "ffn_moe_gate_up", il, m->eg, 2 * n_ffe, n_used);
         // gate is the first half of each expert's output, up the second
         geglu(m->mlp_g, m->mlp_g, m->mlp_u, (int)hp->n_ff);
@@ -341,6 +495,7 @@ const float *model_forward(model *m, int token, int pos) {
             it[n_it++] = (mv_item){&ed[i], m->eg + (size_t)i * 2 * n_ffe, m->ed + (size_t)i * E};
         }
         matvec_multi(it, n_it);
+        PROF(8);
         memset(m->moe, 0, sizeof(float) * E);
         for (int i = 0; i < n_used; i++) {
             float *d = m->ed + (size_t)i * E;
@@ -360,6 +515,7 @@ const float *model_forward(model *m, int token, int pos) {
         vec_add(m->x, m->a, m->x1, E);
         vec_scale(m->x, L->out_scale, E);
         dump(m, "l_out", il, m->x, E, 1);
+        PROF(9);
     }
 
     rmsnorm(m->h, m->x, m->output_norm, E, eps);
@@ -367,6 +523,7 @@ const float *model_forward(model *m, int token, int pos) {
     {
         mv_item it = {&m->tok_embd, m->h, m->logits};
         matvec_multi(&it, 1);
+            PROF(10);
     }
     if (hp->softcap > 0.f) {
         const float c = hp->softcap;

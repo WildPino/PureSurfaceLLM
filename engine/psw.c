@@ -60,3 +60,20 @@ const psw_tensor *psw_find(const psw_file *f, const char *name) {
 }
 
 const void *psw_data(const psw_file *f, const psw_tensor *t) { return f->base + t->offset; }
+
+int psw_lock_hot(const psw_file *f) {
+    const SIZE_T hot = (SIZE_T)f->hdr->hot_size;
+    SIZE_T mn, mx;
+    GetProcessWorkingSetSize(GetCurrentProcess(), &mn, &mx);
+    const SIZE_T want_min = hot + ((SIZE_T)512 << 20);
+    const SIZE_T want_max = (mx > want_min + ((SIZE_T)1 << 30)) ? mx : want_min + ((SIZE_T)1 << 30);
+    if (!SetProcessWorkingSetSizeEx(GetCurrentProcess(), want_min, want_max, QUOTA_LIMITS_HARDWS_MIN_DISABLE)) {
+        fprintf(stderr, "psw: SetProcessWorkingSetSizeEx failed (%lu)\n", GetLastError());
+        return -1;
+    }
+    if (!VirtualLock((LPVOID)(f->base + f->hdr->hot_offset), hot)) {
+        fprintf(stderr, "psw: VirtualLock of %.2f GB failed (%lu)\n", hot / 1e9, GetLastError());
+        return -1;
+    }
+    return 0;
+}

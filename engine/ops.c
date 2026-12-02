@@ -2,6 +2,7 @@
 
 #include <arm_neon.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <string.h>
 
 #include "kernels.h"
@@ -12,41 +13,63 @@ static int g_mode = 1;
 
 void matvec_set_mode(int mode) { g_mode = mode; }
 
+// Work is cut into chunks of rows of roughly equal byte size and handed out through an atomic counter, so that items
+// of different weight types (a dense Q8_0 row costs several expert rows) do not leave threads idle.
 typedef struct {
-    const mv_item *items;
-    int n;
-    int64_t total_rows;
-} mv_job;
+    const mv_item *it;
+    int64_t r0, r1;
+} mv_chunk;
+
+#define MAX_CHUNKS 4096
+
+static struct {
+    mv_chunk chunks[MAX_CHUNKS];
+    int n_chunks;
+    _Alignas(64) atomic_int next;
+} J;
+
+static void run_chunk(const mv_chunk *c) {
+    const mv_item *it = c->it;
+    if (g_mode == 0 || !kernel_rows(it->w, it->x, it->y, c->r0, c->r1)) {
+        for (int64_t r = c->r0; r < c->r1; r++) {
+            const uint8_t *row = it->w->data + (size_t)r * it->w->row_bytes;
+            it->y[r] = it->w->type == 0 ? vec_dot_f32((const float *)row, it->x, (int)it->w->ncols)
+                                        : dot_row_ref(it->w->type, row, it->x, it->w->ncols);
+        }
+    }
+}
 
 static void mv_worker(void *arg, int ith, int nth) {
-    const mv_job *j = arg;
-    // split the flattened rows in nth contiguous chunks, rounded to 4 rows for the kernels
-    int64_t r0 = (j->total_rows * ith / nth) & ~(int64_t)3;
-    int64_t r1 = ith == nth - 1 ? j->total_rows : (j->total_rows * (ith + 1) / nth) & ~(int64_t)3;
-    int64_t base = 0;
-    for (int i = 0; i < j->n && r0 < r1; i++) {
-        const mv_item *it = &j->items[i];
-        const int64_t nr = it->w->nrows;
-        if (r0 < base + nr) {
-            const int64_t a = r0 - base, b = (r1 < base + nr ? r1 : base + nr) - base;
-            if (g_mode == 0 || !kernel_rows(it->w, it->x, it->y, a, b)) {
-                for (int64_t r = a; r < b; r++) {
-                    const uint8_t *row = it->w->data + (size_t)r * it->w->row_bytes;
-                    it->y[r] = it->w->type == 0 ? vec_dot_f32((const float *)row, it->x, (int)it->w->ncols)
-                                                : dot_row_ref(it->w->type, row, it->x, it->w->ncols);
-                }
-            }
-            r0 = base + b;
-        }
-        base += nr;
+    (void)arg, (void)ith, (void)nth;
+    for (;;) {
+        const int c = atomic_fetch_add_explicit(&J.next, 1, memory_order_relaxed);
+        if (c >= J.n_chunks) return;
+        run_chunk(&J.chunks[c]);
     }
 }
 
 void matvec_multi(const mv_item *items, int n) {
-    mv_job j = {items, n, 0};
-    for (int i = 0; i < n; i++) j.total_rows += items[i].w->nrows;
+    size_t total = 0;
+    for (int i = 0; i < n; i++) total += (size_t)items[i].w->nrows * items[i].w->row_bytes;
+    // about 16 chunks per thread, at least 16 KB each
+    size_t target = total / ((size_t)pool_size() * 16);
+    if (target < (16 << 10)) target = 16 << 10;
+    J.n_chunks = 0;
+    for (int i = 0; i < n; i++) {
+        const weight *w = items[i].w;
+        int64_t rows = (int64_t)(target / w->row_bytes);
+        rows = rows < 4 ? 4 : rows & ~(int64_t)3;
+        for (int64_t r = 0; r < w->nrows; r += rows) {
+            if (J.n_chunks == MAX_CHUNKS) {  // too many: merge the rest of this item into one chunk
+                J.chunks[J.n_chunks - 1].r1 = w->nrows;
+                break;
+            }
+            J.chunks[J.n_chunks++] = (mv_chunk){&items[i], r, r + rows < w->nrows ? r + rows : w->nrows};
+        }
+    }
+    atomic_store_explicit(&J.next, 0, memory_order_relaxed);
     if (g_mode == 1) kernel_prepare(items, n);  // quantize the activations once per distinct input
-    pool_run(mv_worker, &j);
+    pool_run(mv_worker, NULL);
 }
 
 float vec_dot_f32(const float *a, const float *b, int n) {
@@ -61,6 +84,37 @@ float vec_dot_f32(const float *a, const float *b, int n) {
     float s = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
     for (; i < n; i++) s += a[i] * b[i];
     return s;
+}
+
+float vec_dot_f32_f16(const float *a, const uint16_t *b, int n) {
+    float32x4_t s0 = vdupq_n_f32(0), s1 = vdupq_n_f32(0);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const float16x8_t h = vreinterpretq_f16_u16(vld1q_u16(b + i));
+        s0 = vfmaq_f32(s0, vld1q_f32(a + i), vcvt_f32_f16(vget_low_f16(h)));
+        s1 = vfmaq_f32(s1, vld1q_f32(a + i + 4), vcvt_high_f32_f16(h));
+    }
+    float s = vaddvq_f32(vaddq_f32(s0, s1));
+    for (; i < n; i++) s += a[i] * fp16_to_f32(b[i]);
+    return s;
+}
+
+void vec_mad_f16(float *y, const uint16_t *x, float s, int n) {
+    const float32x4_t vs = vdupq_n_f32(s);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const float16x8_t h = vreinterpretq_f16_u16(vld1q_u16(x + i));
+        vst1q_f32(y + i, vfmaq_f32(vld1q_f32(y + i), vcvt_f32_f16(vget_low_f16(h)), vs));
+        vst1q_f32(y + i + 4, vfmaq_f32(vld1q_f32(y + i + 4), vcvt_high_f32_f16(h), vs));
+    }
+    for (; i < n; i++) y[i] += s * fp16_to_f32(x[i]);
+}
+
+void f32_to_f16_row(uint16_t *dst, const float *src, int n) {
+    for (int i = 0; i < n; i++) {
+        __fp16 h = (__fp16)src[i];
+        memcpy(&dst[i], &h, 2);
+    }
 }
 
 void vec_mad_f32(float *y, const float *x, float s, int n) {
@@ -97,11 +151,36 @@ void softmax(float *x, int n) {
     for (int i = 0; i < n; i++) x[i] *= inv;
 }
 
+// GELU (tanh approximation) through a table indexed by the f16 bits of the input, as ggml does on the CPU, so that
+// the results match llama.cpp bit for bit; it is also faster than tanhf.
+static uint16_t gelu_tab[65536];
+static int gelu_ready;
+
+static void gelu_init(void) {
+    const float c = 0.79788456080286535587989211986876f;
+    for (int i = 0; i < 65536; i++) {
+        const uint16_t h = (uint16_t)i;
+        const float x = fp16_to_f32(h);
+        const __fp16 y = (__fp16)(0.5f * x * (1.0f + tanhf(c * x * (1.0f + 0.044715f * x * x))));
+        memcpy(&gelu_tab[i], &y, 2);
+    }
+    gelu_ready = 1;
+}
+
 void geglu(float *out, const float *gate, const float *up, int n) {
-    const float c = 0.7978845608028654f;  // sqrt(2 / pi)
+    if (!gelu_ready) gelu_init();
     for (int i = 0; i < n; i++) {
         const float g = gate[i];
-        out[i] = 0.5f * g * (1.0f + tanhf(c * g * (1.0f + 0.044715f * g * g))) * up[i];
+        if (g <= -10.0f) {
+            out[i] = 0.0f;
+        } else if (g >= 10.0f) {
+            out[i] = g * up[i];
+        } else {
+            const __fp16 h = (__fp16)g;
+            uint16_t t;
+            memcpy(&t, &h, 2);
+            out[i] = fp16_to_f32(gelu_tab[t]) * up[i];
+        }
     }
 }
 

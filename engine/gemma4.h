@@ -17,12 +17,13 @@ typedef struct {
     const float *attn_norm, *q_norm, *k_norm, *post_attn_norm;
     weight ffn_gate, ffn_up, ffn_down;  // dense MLP
     const float *ffn_norm, *post_ffw_norm_1, *pre_ffw_norm_2, *post_ffw_norm_2, *post_ffw_norm;
-    const float *router, *router_scale;  // router: F32 [n_expert][n_embd]
+    weight router;                       // F32 [n_expert][n_embd]
+    const float *router_scale;
     weight gate_up_exps, down_exps;      // [n_expert] x (2*n_ff_exp rows) and [n_expert] x (n_embd rows)
     const float *down_exps_scale;        // [n_expert]
     float out_scale;
     int swa, n_kv, head_dim, kv_len;     // kv_len: ring size (window) or max context
-    float *k_cache, *v_cache;            // [kv_len][n_kv][head_dim]
+    uint16_t *k_cache, *v_cache;         // f16 [kv_len][n_kv][head_dim], as llama.cpp's default KV type
 } layer;
 
 typedef struct {
@@ -39,9 +40,12 @@ typedef struct {
     const char **tok_text;
     uint32_t *tok_len;
     FILE *dump;  // when set, intermediate tensors are written in the llama-dump record format
+    int prefetch;  // issue PrefetchVirtualMemory for the selected experts right after the router
 } model;
 
 int model_load(model *m, const char *path, int max_ctx);
 void model_free(model *m);
 // Runs one token at position pos (positions must be fed in order from 0) and returns the logits [n_vocab].
 const float *model_forward(model *m, int token, int pos);
+void model_profile_print(int n_tokens);  // time per phase, accumulated since the last reset
+void model_profile_reset(void);

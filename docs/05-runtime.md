@@ -84,13 +84,16 @@ Consequences:
   a separate mmapped region that Windows may page.
 - **Expert prefetch**: the router is computed before the dense MLP (both read `x1`). As soon as the top-8 are known,
   `PrefetchVirtualMemory` is issued for those 8 experts and the dense MLP runs while they come in from the SSD.
+  Measured in P2.2: it slows decode when the experts are already in the page cache (the usual case), so it is off by
+  default (`psl --prefetch`).
 - **Kernels (CPU, NEON, Phase 2–3)**: GEMV for the types of the target mix (UD-Q2_K_XL: IQ2_XS, IQ3_XXS, IQ4_NL
   through codebook lookups with `TBL`; Q5_K, Q6_K, Q8_0), with on-the-fly
   int8 activations and `SDOT`. Fused RMSNorm + quantize-activation, fused gate/up + GELU, expert down + weighted
   accumulate. A persistent pool of ~8 threads, split across output rows (P0.3/P0.5: 8 threads saturate the bus).
 - **Attention**: decode attention over at most 1024 positions on 25 layers and up to 32k on 5 layers with 2 KV heads.
-  This is small next to the weights (~0.9 GB of KV at 32k against 3.2 GB of weights). The KV cache is f16 first; q8
-  only if memory requires it.
+  In bytes this is small next to the weights (~0.9 GB of KV at 32k against 2.35 GB of weights per token), but not in
+  compute: f32 attention costs ~1 µs per cached position per layer on one core (P2.2), ~40 ms per token at 32k on the
+  global layers. The KV cache is f16 in v0; q8 with SDOT is needed for 32k.
 - **Prefill**: Adreno OpenCL in Phase 4. Per token, Gemma needs ~7× less compute than a dense 27B model.
 - **Verification**: tensor dumps from llama.cpp (`GGML_SCHED` callback / `llama-eval-callback`) on fixed prompts,
   compared layer by layer with tolerances, then top-1 agreement ≥ 99% over a few thousand tokens (gate G2).

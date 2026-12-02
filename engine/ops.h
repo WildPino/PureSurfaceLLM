@@ -16,6 +16,9 @@ void matvec_multi(const mv_item *items, int n);
 void matvec_set_mode(int mode);
 
 float vec_dot_f32(const float *a, const float *b, int n);
+float vec_dot_f32_f16(const float *a, const uint16_t *b, int n);
+void vec_mad_f16(float *y, const uint16_t *x, float s, int n);  // y += s * x
+void f32_to_f16_row(uint16_t *dst, const float *src, int n);
 void vec_mad_f32(float *y, const float *x, float s, int n);  // y += s * x
 void vec_scale(float *x, float s, int n);
 void vec_add(float *y, const float *a, const float *b, int n);

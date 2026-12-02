@@ -66,3 +66,5 @@ int psw_open(psw_file *f, const char *path);
 void psw_close(psw_file *f);
 const psw_tensor *psw_find(const psw_file *f, const char *name);  // NULL if absent
 const void *psw_data(const psw_file *f, const psw_tensor *t);
+// Pins the hot region in RAM (raises the working-set minimum, then VirtualLock). Returns 0 on success.
+int psw_lock_hot(const psw_file *f);
