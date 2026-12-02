@@ -27,6 +27,9 @@
 // --bench measures the kernel throughput per weight type instead.
 // --kv q8 (default) keeps the KV cache in 8 bits (llama.cpp's q8_0: int8 values, one f16 scale per 32); --kv f16
 // keeps it in f16.
+// --prompt-cache FILE reuses the KV state saved in FILE for a prompt that starts the same way (prefilling only the
+// rest), and saves the state after the prompt into FILE.
+// --no-att-multi runs the attention of MTP verification batches one token at a time (A/B tests).
 // --no-qk-mmla computes the global layers' 8-bit attention scores with SDOT instead of SMMLA (A/B tests).
 // --att-bench times the one-token attention on a sliding-window and a global layer at several cache depths (use --ctx).
 // --ref uses the reference (dequantize + float) row kernels instead of the NEON ones.
@@ -175,7 +178,8 @@ static int on_logits(model *m, int p, int in, const float *logits, double dt, in
 }
 
 int main(int argc, char **argv) {
-    const char *path = NULL, *tokens = NULL, *dump_path = NULL, *mtp_path = NULL, *vocab_path = NULL, *ids_out = NULL;
+    const char *path = NULL, *tokens = NULL, *dump_path = NULL, *mtp_path = NULL, *vocab_path = NULL, *ids_out = NULL,
+               *prompt_cache = NULL;
     int n_gen = 0, threads = 10, ctx = 4096, ref = 0, quiet = 0, bench = 0, text = 0, n_done = 0, lock = 0, prefetch = 0, profile = 0,
         warm = 0, reps = 1, batch = 0, batch_check = 0, n_draft = 3, mtp_log = 0, verify_bench = 0, ab = 0, draft_n = 0, ab_batch = 0, ab_tile8 = 0, ab_att = 0;
     float p_min = 0.85f;  // P3.2: K = 3, P = 0.85 is the fastest setting measured
@@ -224,9 +228,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--draft-vocab")) vocab_path = v, i++;
         else if (!strcmp(a, "--draft-n")) draft_n = atoi(v), i++;
         else if (!strcmp(a, "--ids-out")) ids_out = v, i++;
+        else if (!strcmp(a, "--prompt-cache")) prompt_cache = v, i++;
         else if (!strcmp(a, "--no-gemm")) kernel_set_gemm(0);
         else if (!strcmp(a, "--no-tile8")) kernel_set_tile8(0);
         else if (!strcmp(a, "--no-qk-mmla")) model_set_qk_mmla(0);
+        else if (!strcmp(a, "--no-att-multi")) model_set_att_multi(0);
         else if (!strcmp(a, "--gemm-check")) bench = 2;
         else if (!strcmp(a, "--gemm-bench")) bench = 3;
         else if (!strcmp(a, "--peak-bench")) bench = 4;
@@ -337,7 +343,20 @@ int main(int argc, char **argv) {
         }
         int stop = 0, n_steps = 0, n_drafted = 0, n_accepted = 0;
         double t_draft = 0, t_verify = 0, t_gen0 = 0;
-        int pos = 0;
+        int pos = 0, n_cached = 0;
+        if (prompt_cache) {  // continue from the saved KV state of a prompt that starts the same way
+            t0 = now_s();
+            n_cached = model_state_load(&m, prompt_cache, prompt, n_prompt);
+            if (n_cached < 0) {
+                fprintf(stderr, "cannot read %s\n", prompt_cache);
+                n_cached = 0;
+            }
+            for (int p = 0; p < n_cached; p++) hist[p] = prompt[p];
+            pos = n_cached;
+            t_prompt += now_s() - t0;
+            fprintf(stderr, "prompt cache %s: %d of %d prompt tokens reused, loaded in %.2f s\n", prompt_cache,
+                    n_cached, n_prompt, now_s() - t0);
+        }
         for (; pos < n_prompt + n_gen && pos < ctx && !stop;) {
             // prompt tokens go in chunks of `batch`; --batch-check takes chunks of PSL_MAX_LOGITS with every logit
             int c = 1, all = 0;
@@ -354,6 +373,14 @@ int main(int argc, char **argv) {
             }
             if (pos < n_prompt) tok = prompt[pos];
             if (pos == n_prompt) {
+                if (prompt_cache && n_cached < n_prompt - 1) {  // something new to save
+                    t0 = now_s();
+                    if (model_state_save(&m, prompt_cache, prompt, n_prompt) != 0)
+                        fprintf(stderr, "cannot write %s\n", prompt_cache);
+                    else
+                        fprintf(stderr, "prompt cache %s: saved %d positions in %.2f s\n", prompt_cache, n_prompt,
+                                now_s() - t0);
+                }
                 if (profile) {
                     fprintf(stderr, "prompt ");
                     model_profile_print(n_prompt);

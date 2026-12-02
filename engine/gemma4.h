@@ -54,9 +54,18 @@ typedef struct {
 // KV cache type of the models loaded from now on: f16 (0, llama.cpp's default) or 8-bit (1, llama.cpp's q8_0; the
 // default here)
 void model_set_kv_q8(int on);
-void model_set_qk_mmla(int on);  // 8-bit cache, global layers: scores with SMMLA (1, default) or SDOT (0)
+void model_set_qk_mmla(int on);    // 8-bit cache, global layers: scores with SMMLA (1, default) or SDOT (0)
+void model_set_att_multi(int on);  // MTP verification: one attention call per batch (1, default) or per token (0)
 int model_load(model *m, const char *path, int max_ctx);
 void model_free(model *m);
+// Prompt cache: the KV cache of positions 0 .. n - 1, which ran the tokens tokens[0 .. n), saved to a file.
+int model_state_save(const model *m, const char *path, const int *tokens, int n);
+// Loads a state saved by model_state_save, as far as it serves a prompt tokens[0 .. n): returns k, the number of
+// leading positions now in the cache (the prompt continues at position k; k < n, so the last prompt token always runs
+// and gives the logits), 0 when nothing can be reused (no file, another model or cache type, different first tokens),
+// -1 on a read error. The sliding-window layers keep only their last window + PSL_MAX_BATCH positions, so a saved
+// state serves prompts that share all but its last ~PSL_MAX_BATCH tokens or more.
+int model_state_load(model *m, const char *path, const int *tokens, int n);
 // Runs one token at position pos (positions must be fed in order from 0) and returns the logits [n_vocab].
 const float *model_forward(model *m, int token, int pos);
 // Runs n tokens (n <= PSL_MAX_BATCH) at positions pos0 .. pos0 + n - 1, as one batch: every weight is read once for

@@ -88,16 +88,16 @@ thermal state. Awaiting sign-off.
       in the same thermal state (P4.1–P4.2).
 - [x] Split-K attention for 32k, Q8 KV: split-K decode attention, tiled prefill attention (P4.3), 8-bit KV cache and
       one cache read per MTP verification batch on the global layers (P4.4).
-- [ ] **Prefix cache**: snapshots of KV + linear-attention state on disk/RAM, so system prompts and documents are never
-      prefilled twice.
+- [x] **Prefix cache**: snapshots of the KV state on disk, so system prompts and documents are never prefilled twice
+      (`--prompt-cache`, P4.5; Gemma 4 has no linear-attention state). Reuse in RAM across chat turns: with the server.
 
 **Gate G4**: prefill ≥ 2.5× the baseline; a 32k prompt with measured TTFT; decode at 32k ≥ 80% of decode at empty
 context.
 
 **Status 2026-12-02** ([bench/RESULTS.md](../bench/RESULTS.md), P4.1–P4.4): prefill met, ×3.08 stock llama.cpp in
 the same thermal state and ×2.73 the cool baseline number (212 vs 77.6 t/s). 32k prompt: TTFT 339 s (93 t/s). Plain
-decode at 32k is 92% of decode at empty context, same thermal state: met. Prefix cache still to do; MTP at 32k gains
-little over plain decoding (12.7 vs 11.6 t/s).
+decode at 32k is 92% of decode at empty context, same thermal state: met. Prefix cache done (P4.5: a 3.2k-token
+document re-asked in 2.0 s instead of 23.6). MTP at 32k gains little over plain decoding (12.7 vs 11.6 t/s).
 
 ## Phase 5 — Real use and wrap-up (days 22–28)
 

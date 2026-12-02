@@ -165,6 +165,114 @@ int model_load(model *m, const char *path, int max_ctx) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// prompt cache: the KV cache of the first n positions in a file. Header, the n tokens, then per layer the first
+// position it holds (sliding-window layers keep only their last kv_len positions) and, per cache array and KV head,
+// the rows of positions s0 .. n - 1 in order.
+
+typedef struct {
+    char magic[8];
+    uint32_t version, n_layer, n_embd, n_vocab, kv_q8;
+    int32_t n;
+    uint64_t model_size;
+} state_hdr;
+
+static const char STATE_MAGIC[8] = {'P', 'S', 'L', 'K', 'V', 'S', 'T', '1'};
+
+// the cache arrays of a layer ([n_kv][kv_len][row bytes] each): K and V rows, and with the 8-bit cache their scales
+static int layer_arrays(const layer *L, uint8_t *base[4], size_t row[4]) {
+    const int hd = L->head_dim;
+    if (L->kq) {
+        base[0] = (uint8_t *)L->kq, base[1] = (uint8_t *)L->kd, base[2] = (uint8_t *)L->vq, base[3] = (uint8_t *)L->vd;
+        row[0] = row[2] = (size_t)hd, row[1] = row[3] = (size_t)hd / 32 * 2;
+        return 4;
+    }
+    base[0] = (uint8_t *)L->k_cache, base[1] = (uint8_t *)L->v_cache;
+    row[0] = row[1] = (size_t)hd * 2;
+    return 2;
+}
+
+int model_state_save(const model *m, const char *path, const int *tokens, int n) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    state_hdr h = {{0}, 1, m->hp.n_layer, m->hp.n_embd, m->hp.n_vocab, m->L[0].kq != NULL, n, (uint64_t)m->f.size};
+    memcpy(h.magic, STATE_MAGIC, 8);
+    int ok = fwrite(&h, sizeof h, 1, f) == 1 && fwrite(tokens, sizeof(int), (size_t)n, f) == (size_t)n;
+    for (uint32_t il = 0; il < m->hp.n_layer && ok; il++) {
+        const layer *L = &m->L[il];
+        const int R = L->kv_len, s0 = n - R > 0 ? n - R : 0;
+        ok = fwrite(&s0, sizeof s0, 1, f) == 1;
+        uint8_t *base[4];
+        size_t row[4];
+        const int na = layer_arrays(L, base, row);
+        for (int a = 0; a < na && ok; a++)
+            for (int hk = 0; hk < L->n_kv && ok; hk++) {
+                const uint8_t *hb = base[a] + (size_t)hk * R * row[a];
+                // positions s0 .. n - 1 from their ring slots, in at most two contiguous pieces
+                for (int p = s0; p < n && ok;) {
+                    const int slot = p % R, cnt = n - p < R - slot ? n - p : R - slot;
+                    ok = fwrite(hb + (size_t)slot * row[a], row[a], (size_t)cnt, f) == (size_t)cnt;
+                    p += cnt;
+                }
+            }
+    }
+    if (fclose(f) != 0) ok = 0;
+    return ok ? 0 : -1;
+}
+
+int model_state_load(model *m, const char *path, const int *tokens, int n) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    state_hdr h;
+    if (fread(&h, sizeof h, 1, f) != 1 || memcmp(h.magic, STATE_MAGIC, 8) || h.version != 1 ||
+        h.n_layer != m->hp.n_layer || h.n_embd != m->hp.n_embd || h.n_vocab != m->hp.n_vocab ||
+        h.kv_q8 != (m->L[0].kq != NULL) || h.model_size != (uint64_t)m->f.size || h.n <= 0) {
+        fclose(f);
+        return 0;
+    }
+    int *saved = (int *)malloc(sizeof(int) * (size_t)h.n);
+    if (!saved || fread(saved, sizeof(int), (size_t)h.n, f) != (size_t)h.n) {
+        free(saved);
+        fclose(f);
+        return -1;
+    }
+    int k = 0;  // positions to reuse: the common prefix, short of the prompt's last token
+    while (k < h.n && k < n - 1 && saved[k] == tokens[k]) k++;
+    free(saved);
+    int ok = 1;
+    for (uint32_t il = 0; il < m->hp.n_layer && ok && k > 0; il++) {
+        layer *L = &m->L[il];
+        const int R = L->kv_len;
+        int s0;
+        if (fread(&s0, sizeof s0, 1, f) != 1) {
+            ok = 0;
+            break;
+        }
+        // positions the prompt's continuation can see: from k - window + 1 (sliding-window layers), else from 0
+        const int need0 = L->swa && k - L->window + 1 > 0 ? k - L->window + 1 : 0;
+        if (need0 < s0 || k > R + need0) {  // overwritten in the saved ring, or more than this cache holds
+            k = 0;
+            break;
+        }
+        uint8_t *base[4];
+        size_t row[4];
+        const int na = layer_arrays(L, base, row);
+        for (int a = 0; a < na && ok; a++)
+            for (int hk = 0; hk < L->n_kv && ok; hk++) {
+                uint8_t *hb = base[a] + (size_t)hk * R * row[a];
+                ok = _fseeki64(f, (int64_t)(need0 - s0) * (int64_t)row[a], SEEK_CUR) == 0;
+                for (int p = need0; p < k && ok;) {
+                    const int slot = p % R, cnt = k - p < R - slot ? k - p : R - slot;
+                    ok = fread(hb + (size_t)slot * row[a], row[a], (size_t)cnt, f) == (size_t)cnt;
+                    p += cnt;
+                }
+                if (ok) ok = _fseeki64(f, (int64_t)(h.n - k) * (int64_t)row[a], SEEK_CUR) == 0;
+            }
+    }
+    fclose(f);
+    return ok ? k : -1;
+}
+
 void model_free(model *m) {
     for (uint32_t il = 0; il < m->hp.n_layer; il++) {
         _aligned_free(m->L[il].k_cache);
@@ -1148,6 +1256,9 @@ static void attn_tile_worker(void *arg, int ith, int nth) {
     }
 }
 
+static int g_att_multi = 1;  // verification batches: one attention call for all their tokens (0: one per token)
+void model_set_att_multi(int on) { g_att_multi = on; }
+
 static int g_att_tiled = 1;
 void model_set_tiled_attention(int on) { g_att_tiled = on; }
 
@@ -1655,7 +1766,7 @@ const float *model_forward_batch(model *m, const int *tokens, int n, int pos0, i
         run_stage(&bc, st_qk);
         PROF(1);
         if (n < 5) {  // as in model_forward (MTP verification must match it exactly)
-            if (n > 1 && L->kq && !(L->swa && pos0 + n - 1 - L->window + 1 > 0))  // every token sees from 0
+            if (n > 1 && g_att_multi && L->kq && !(L->swa && pos0 + n - 1 - L->window + 1 > 0))  // all see from 0
                 model_attention_n(L, nh, 0, pos0, n, b->q, b->att);
             else
                 for (int t = 0; t < n; t++) attention(m, L, pos0 + t, b->q + (size_t)t * HQl, b->att + (size_t)t * HQl);

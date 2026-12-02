@@ -776,3 +776,18 @@ ms per token, more than the 8.9 ms of the isolated benchmark: hot, the bandwidth
 
 MTP at depth gains little: verification costs 164 ms per step (112 at empty context), as the sliding-window layers
 still read their cache once per verified token.
+
+### P4.5 — Prompt cache (2026-12-02)
+
+`psl --prompt-cache FILE` saves the KV cache after the prompt (`model_state_save`) and, on the next run, reuses it
+for a prompt that starts with the same tokens (`model_state_load`): only the rest is prefilled. Gemma 4 has no
+recurrent state, so the KV cache is the whole state. The file holds the tokens and, per layer, the cache rows: all
+positions on global layers, the last window + 512 on sliding-window layers (a saved state serves prompts that share
+all but its last ~512 tokens or more). The last prompt token always runs, for its logits and the MTP head's input.
+8-bit cache at 3218 positions: 202 MB, saved in 0.1–1.2 s, loaded in 0.03–0.11 s.
+
+- 3218-token document, then a 33-token question after it: TTFT 23.6 s without the cache, 2.0 s with it.
+- Exactness: a 3072-token prefix saved, then the 3105-token prompt continued from the file, against the same prompt
+  prefilled in one run with the same batches: generated text bit-identical (64 tokens). From a reused state MTP output
+  stays identical to plain decoding.
+- A file from another model or cache type is ignored (0 tokens reused).
