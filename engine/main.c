@@ -10,10 +10,15 @@
 // --batch B feeds the prompt in batches of B tokens (model_forward_batch); --batch-check uses batches of
 // PSL_MAX_LOGITS and prints every position, to compare the batched path with the one-token path.
 // --mtp head.psw drafts up to --draft K tokens per step with the MTP head and verifies them in one batched target
-// forward pass (greedy: the output is the target's own greedy sequence).
+// forward pass (greedy: the output is the target's own greedy sequence). --p-min P stops drafting at the first draft
+// token whose probability under the head is below P; --mtp-log prints those probabilities and the accepted count of
+// every step. --verify-bench times, after generation, batched forward passes of 1 .. PSL_MAX_LOGITS generated tokens
+// (the cost of verifying 0 .. PSL_MAX_LOGITS - 1 drafts). With --ab the repetitions (-r) alternate between plain
+// decoding and MTP, so that both are measured in the same thermal state.
 // --text prints only the generated text (statistics go to stderr).
 // --bench measures the kernel throughput per weight type instead.
 // --ref uses the reference (dequantize + float) row kernels instead of the NEON ones.
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -89,6 +94,33 @@ static int argmax(const float *x, int n) {
     return 0;
 }
 
+// e^x for x <= 0, about 1e-6 relative error (degree-5 polynomial for 2^f, f in [-0.5, 0.5])
+static inline float32x4_t exp_neg(float32x4_t x) {
+    const float32x4_t t = vmulq_n_f32(vmaxq_f32(x, vdupq_n_f32(-87.f)), 1.44269504f);
+    const float32x4_t n = vrndnq_f32(t), f = vsubq_f32(t, n);
+    float32x4_t p = vdupq_n_f32(1.3333558e-3f);
+    p = vfmaq_f32(vdupq_n_f32(9.6181291e-3f), p, f);
+    p = vfmaq_f32(vdupq_n_f32(5.5504109e-2f), p, f);
+    p = vfmaq_f32(vdupq_n_f32(2.4022651e-1f), p, f);
+    p = vfmaq_f32(vdupq_n_f32(6.9314718e-1f), p, f);
+    p = vfmaq_f32(vdupq_n_f32(1.0f), p, f);
+    return vreinterpretq_f32_s32(vaddq_s32(vreinterpretq_s32_f32(p), vshlq_n_s32(vcvtq_s32_f32(n), 23)));
+}
+
+// softmax probability of x[top], the largest value
+static float top_prob(const float *x, int n, int top) {
+    const float32x4_t mx = vdupq_n_f32(x[top]);
+    float32x4_t s0 = vdupq_n_f32(0), s1 = s0;
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        s0 = vaddq_f32(s0, exp_neg(vsubq_f32(vld1q_f32(x + i), mx)));
+        s1 = vaddq_f32(s1, exp_neg(vsubq_f32(vld1q_f32(x + i + 4), mx)));
+    }
+    float sum = vaddvq_f32(vaddq_f32(s0, s1));
+    for (; i < n; i++) sum += expf(x[i] - x[top]);
+    return 1.0f / sum;
+}
+
 // Handles the logits at position p (input token `in`): optional dump record, the printed line or text, and the next
 // input token once the prompt is consumed. Returns 1 when generation should stop.
 static int on_logits(model *m, int p, int in, const float *logits, double dt, int n_prompt, int text, int quiet,
@@ -132,7 +164,8 @@ static int on_logits(model *m, int p, int in, const float *logits, double dt, in
 int main(int argc, char **argv) {
     const char *path = NULL, *tokens = NULL, *dump_path = NULL, *mtp_path = NULL;
     int n_gen = 0, threads = 10, ctx = 4096, ref = 0, quiet = 0, bench = 0, text = 0, n_done = 0, lock = 0, prefetch = 0, profile = 0,
-        warm = 0, reps = 1, batch = 1, batch_check = 0, n_draft = 3;
+        warm = 0, reps = 1, batch = 1, batch_check = 0, n_draft = 3, mtp_log = 0, verify_bench = 0, ab = 0;
+    float p_min = 0.f;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         const char *v = i + 1 < argc ? argv[i + 1] : "";
@@ -166,6 +199,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--batch")) batch = atoi(v), i++;
         else if (!strcmp(a, "--mtp")) mtp_path = v, i++;
         else if (!strcmp(a, "--draft")) n_draft = atoi(v), i++;
+        else if (!strcmp(a, "--p-min")) p_min = (float)atof(v), i++;
+        else if (!strcmp(a, "--mtp-log")) mtp_log = 1;
+        else if (!strcmp(a, "--verify-bench")) verify_bench = 1;
+        else if (!strcmp(a, "--ab")) ab = 1;
         else if (!strcmp(a, "--batch-check")) batch = PSL_MAX_LOGITS, batch_check = 1;
         else {
             fprintf(stderr, "unknown argument %s\n", a);
@@ -233,7 +270,9 @@ int main(int argc, char **argv) {
         }
     }
 
+    static int hist[65536 + PSL_MAX_LOGITS];  // the input token of every position
     for (int rep = 0; rep < reps; rep++) {
+        const int use_mtp = mtp_path && (!ab || rep % 2 == 1);  // --ab: plain and MTP runs alternate
         n_done = 0;
         model_profile_reset();
         int tok = prompt[0];
@@ -264,7 +303,7 @@ int main(int argc, char **argv) {
                 faults0 = pmc.PageFaultCount;
                 t_gen0 = now_s();  // generation is timed on the wall clock, host work included
             }
-            if (mtp_path && pos >= n_prompt) {
+            if (use_mtp && pos >= n_prompt) {
                 // draft K tokens after tok with the head, then verify tok + drafts in one batch
                 int K = n_draft, seq[PSL_MAX_LOGITS];
                 if (K > n_prompt + n_gen - pos - 1) K = n_prompt + n_gen - pos - 1;
@@ -273,9 +312,18 @@ int main(int argc, char **argv) {
                 seq[0] = tok;
                 t0 = now_s();
                 const float *hin = h_tgt;
+                float pd[PSL_MAX_LOGITS];
                 for (int i = 0; i < K; i++) {
-                    seq[i + 1] = argmax(mtp_step(&d, &m, seq[i], pos, hin, h_dft), (int)d.hp.n_vocab);
+                    const float *lg = mtp_step(&d, &m, seq[i], pos, hin, h_dft);
+                    seq[i + 1] = argmax(lg, (int)d.hp.n_vocab);
                     hin = h_dft;
+                    if (p_min > 0 || mtp_log) {
+                        pd[i] = top_prob(lg, (int)d.hp.n_vocab, seq[i + 1]);
+                        if (pd[i] < p_min) {
+                            K = i;
+                            break;
+                        }
+                    }
                 }
                 const double t1 = now_s();
                 const float *logits = model_forward_batch(&m, seq, K + 1, pos, 1);
@@ -288,6 +336,12 @@ int main(int argc, char **argv) {
                                      text, quiet, &tok);
                     n_done++;
                     if (stop || j == K || tok != seq[j + 1]) break;
+                }
+                for (int i = 0; i <= j && pos + i < 65536; i++) hist[pos + i] = seq[i];
+                if (mtp_log) {
+                    fprintf(stderr, "mtp step %d accepted %d p", K, j);
+                    for (int i = 0; i < K; i++) fprintf(stderr, " %.3f", pd[i]);
+                    fprintf(stderr, "\n");
                 }
                 n_steps++;
                 n_drafted += K;
@@ -306,12 +360,36 @@ int main(int argc, char **argv) {
                 const int p = pos + i, in = p < n_prompt ? prompt[p] : tok;
                 const float *lg = all ? logits + (size_t)i * m.hp.n_vocab : logits;
                 stop = on_logits(&m, p, in, lg, c == 1 ? dt : dt / c, n_prompt, text, quiet, &tok);
+                if (p < 65536) hist[p] = in;
             }
             if (mtp_path && pos + c == n_prompt)  // the head's first input state: the last prompt position
                 memcpy(h_tgt, model_hidden(&m, all ? c - 1 : 0), sizeof(float) * m.hp.n_embd);
             pos += c;
         }
         if (n_done > 0) t_gen = now_s() - t_gen0;
+        if (verify_bench && n_done >= 32 + PSL_MAX_LOGITS) {
+            // batch sizes interleaved, over 16 start positions, 3 rounds: the thermal state is shared by all sizes
+            double tv[PSL_MAX_LOGITS + 1] = {0};
+            for (int round = 0; round < 3; round++)
+                for (int s = 0; s < 16; s++)
+                    for (int nb = 1; nb <= PSL_MAX_LOGITS; nb++) {
+                        const int start = n_prompt + 2 * s;
+                        t0 = now_s();
+                        model_forward_batch(&m, hist + start, nb, start, 1);
+                        tv[nb] += now_s() - t0;
+                    }
+            fprintf(stderr, "verification cost (ms) by batch size:");
+            for (int nb = 1; nb <= PSL_MAX_LOGITS; nb++) fprintf(stderr, " %d: %.1f", nb, tv[nb] * 1e3 / 48);
+            fprintf(stderr, "\n");
+            if (profile)  // where the time goes, per batch size
+                for (int nb = 1; nb <= 4; nb++) {
+                    model_profile_reset();
+                    for (int s = 0; s < 16; s++)
+                        model_forward_batch(&m, hist + n_prompt + 2 * s, nb, n_prompt + 2 * s, 1);
+                    fprintf(stderr, "batch of %d, ", nb);
+                    model_profile_print(16);
+                }
+        }
         if (text) printf("\n");
         fprintf(stderr, "prompt: %d tokens in %.2f s (%.1f t/s); generation: %d tokens, %.2f t/s\n", n_prompt, t_prompt,
                 t_prompt > 0 ? n_prompt / t_prompt : 0.0, n_done, n_done > 0 && t_gen > 0 ? n_done / t_gen : 0.0);

@@ -103,13 +103,28 @@ static size_t act_row_bytes(int form, int64_t nc) {
     return form == ACT_Q8_0 ? (size_t)(nc / QK8_0) * sizeof(block_q8_0) : (size_t)(nc / QK_K) * sizeof(block_q8_K);
 }
 
+// rows of x an item reads: n, or the largest index in rows + 1
+static int item_rows(const mv_item *it) {
+    const int nt = it->n > 1 ? it->n : 1;
+    if (!it->rows) return nt;
+    int r = 0;
+    for (int t = 0; t < nt; t++) r = it->rows[t] + 1 > r ? it->rows[t] + 1 : r;
+    return r;
+}
+
 void kernel_prepare(const mv_item *items, int n) {
     if (!tables_ready) init_tables();
     n_slots = 0;
     for (int i = 0; i < n; i++) {
         const int form = act_form(items[i].w->type);
         if (form < 0) continue;
-        const int nt = items[i].n > 1 ? items[i].n : 1;
+        // one slot per input: as many rows as any item on it reads
+        int nt = 0;
+        for (int j = 0; j < n; j++)
+            if (items[j].x == items[i].x && act_form(items[j].w->type) == form) {
+                const int r = item_rows(&items[j]);
+                nt = r > nt ? r : nt;
+            }
         int found = 0;
         for (int s = 0; s < n_slots; s++) found |= S[s].x == items[i].x && S[s].form == form && S[s].n >= nt;
         if (found) continue;
@@ -364,7 +379,7 @@ static float dot_iq3_xxs(const block_iq3_xxs *w, const block_q8_K *a, int64_t n)
 // accumulated in the same order, so the results are identical.
 
 #define AI static inline __attribute__((always_inline))
-#define ACT_K(t) ((const block_q8_K *)(act + (t) * astride))
+#define ACT_K(t) ((const block_q8_K *)acts[t])
 #define ACT_0(t) ((const block_q8_0 *)(act + (t) * astride))
 
 // Q8_0 activations: dq holds the activation scales of the (up to) 4 tokens as floats, [block][4], so one vector
@@ -414,7 +429,7 @@ AI int32x4_t dot4x16(int8x16_t w0, int8x16_t w1, int8x16_t w2, int8x16_t w3, con
     return vpaddq_s32(vpaddq_s32(p0, p1), vpaddq_s32(p2, p3));
 }
 
-AI void q6_K_mt(const block_q6_K *w, const uint8_t *act, size_t astride, int64_t n, float *y, int64_t ys, int K) {
+AI void q6_K_mt(const block_q6_K *w, const uint8_t *const *acts, int64_t n, float *y, int64_t ys, int K) {
     const uint8x16_t m4 = vdupq_n_u8(0x0f), m3 = vdupq_n_u8(0x03);
     const int8x16_t off = vdupq_n_s8(32);
     float sum[4] = {0, 0, 0, 0};
@@ -450,7 +465,7 @@ AI void q6_K_mt(const block_q6_K *w, const uint8_t *act, size_t astride, int64_t
     for (int t = 0; t < K; t++) y[t * ys] = sum[t];
 }
 
-AI void q5_K_mt(const block_q5_K *w, const uint8_t *act, size_t astride, int64_t n, float *y, int64_t ys, int K) {
+AI void q5_K_mt(const block_q5_K *w, const uint8_t *const *acts, int64_t n, float *y, int64_t ys, int K) {
     const uint8x16_t m4 = vdupq_n_u8(0x0f), one = vdupq_n_u8(1);
     const int32x4_t z = vdupq_n_s32(0);
     float sum[4] = {0, 0, 0, 0};
@@ -500,13 +515,13 @@ AI void q5_K_mt(const block_q5_K *w, const uint8_t *act, size_t astride, int64_t
 }
 
 #define MT_DISPATCH(name, fn, btype)                                                                              \
-    static void name(const btype *w, const uint8_t *act, size_t astride, int nt, int64_t n, float *y, int64_t ys) { \
+    static void name(const btype *w, const uint8_t *const *acts, int nt, int64_t n, float *y, int64_t ys) {     \
         int t = 0;                                                                                                \
-        for (; t + 4 <= nt; t += 4) fn(w, act + t * astride, astride, n, y + t * ys, ys, 4);                      \
+        for (; t + 4 <= nt; t += 4) fn(w, acts + t, n, y + t * ys, ys, 4);                                        \
         switch (nt - t) {                                                                                         \
-            case 3: fn(w, act + t * astride, astride, n, y + t * ys, ys, 3); break;                               \
-            case 2: fn(w, act + t * astride, astride, n, y + t * ys, ys, 2); break;                               \
-            case 1: fn(w, act + t * astride, astride, n, y + t * ys, ys, 1); break;                               \
+            case 3: fn(w, acts + t, n, y + t * ys, ys, 3); break;                                                 \
+            case 2: fn(w, acts + t, n, y + t * ys, ys, 2); break;                                                 \
+            case 1: fn(w, acts + t, n, y + t * ys, ys, 1); break;                                                 \
         }                                                                                                         \
     }
 
@@ -540,7 +555,7 @@ MT_DISPATCH(dot_q5_K_mt, q5_K_mt, block_q5_K)
 
 // IQ2_XS against K token rows at once: each 64 weights are decoded once and used for every token.
 // Same integer sums and the same float accumulation order as dot_iq2_xs, so the results are identical.
-static inline __attribute__((always_inline)) void iq2xs_mt(const block_iq2_xs *w, const uint8_t *act, size_t astride,
+static inline __attribute__((always_inline)) void iq2xs_mt(const block_iq2_xs *w, const uint8_t *const *acts,
                                                           int64_t n, float *y, int64_t ystride, int K) {
     const int32x4_t z = vdupq_n_s32(0);
     float32x4_t acc[4];
@@ -564,7 +579,7 @@ static inline __attribute__((always_inline)) void iq2xs_mt(const block_iq2_xs *w
             const int8x16_t g0 = iq2xs_pair(c01, 0), g1 = iq2xs_pair(c01, 1), g2 = iq2xs_pair(c23, 0),
                             g3 = iq2xs_pair(c23, 1);
             for (int t = 0; t < K; t++) {
-                const int8_t *q8 = ((const block_q8_K *)(act + t * astride))[i].qs + 64 * j;
+                const int8_t *q8 = ACT_K(t)[i].qs + 64 * j;
                 const int32x4_t p0 = vdotq_s32(z, g0, vld1q_s8(q8));
                 const int32x4_t p1 = vdotq_s32(z, g1, vld1q_s8(q8 + 16));
                 const int32x4_t p2 = vdotq_s32(z, g2, vld1q_s8(q8 + 32));
@@ -575,21 +590,12 @@ static inline __attribute__((always_inline)) void iq2xs_mt(const block_iq2_xs *w
         }
         const float dw = fp16_to_f32(w[i].d);
         for (int t = 0; t < K; t++)
-            acc[t] = vmlaq_n_f32(acc[t], vcvtq_f32_s32(isum[t]), dw * ((const block_q8_K *)(act + t * astride))[i].d);
+            acc[t] = vmlaq_n_f32(acc[t], vcvtq_f32_s32(isum[t]), dw * ACT_K(t)[i].d);
     }
     for (int t = 0; t < K; t++) y[t * ystride] = 0.125f * vaddvq_f32(acc[t]);
 }
 
-static void dot_iq2_xs_mt(const block_iq2_xs *w, const uint8_t *act, size_t astride, int nt, int64_t n, float *y,
-                          int64_t ystride) {
-    int t = 0;
-    for (; t + 4 <= nt; t += 4) iq2xs_mt(w, act + t * astride, astride, n, y + t * ystride, ystride, 4);
-    switch (nt - t) {
-        case 3: iq2xs_mt(w, act + t * astride, astride, n, y + t * ystride, ystride, 3); break;
-        case 2: iq2xs_mt(w, act + t * astride, astride, n, y + t * ystride, ystride, 2); break;
-        case 1: iq2xs_mt(w, act + t * astride, astride, n, y + t * ystride, ystride, 1); break;
-    }
-}
+MT_DISPATCH(dot_iq2_xs_mt, iq2xs_mt, block_iq2_xs)
 
 static inline float dot_row(int type, const uint8_t *row, const void *act, int64_t nc) {
     switch (type) {
@@ -613,8 +619,13 @@ int kernel_rows(const mv_item *it, int64_t r0, int64_t r1) {
     const float *dq = NULL;
     size_t astride = 0;
     for (int s = 0; s < n_slots; s++)
-        if (S[s].x == it->x && S[s].form == form && S[s].n >= nt) act = S[s].buf, astride = S[s].row_bytes, dq = S[s].dq;
+        if (S[s].x == it->x && S[s].form == form && S[s].n >= item_rows(it))
+            act = S[s].buf, astride = S[s].row_bytes, dq = S[s].dq;
     if (!act) return 0;
+    // the Q8_0 kernels read the float scales of 4 consecutive tokens: no row indirection there
+    if (it->rows && form == ACT_Q8_0) return 0;
+    const uint8_t *acts[PSL_MAX_BATCH];
+    for (int t = 0; t < nt; t++) acts[t] = act + (size_t)(it->rows ? it->rows[t] : t) * astride;
     const int64_t nc = w->ncols, ldy = it->ldy ? it->ldy : w->nrows;
     float *y = it->y;
     const uint8_t *row = w->data + (size_t)r0 * w->row_bytes;
@@ -623,22 +634,22 @@ int kernel_rows(const mv_item *it, int64_t r0, int64_t r1) {
         if (w->type == PSW_IQ2_XS) {
             for (; r + 2 <= r1; r += 2, row += 2 * w->row_bytes)
                 dot_iq2_xs_x2((const block_iq2_xs *)row, (const block_iq2_xs *)(row + w->row_bytes),
-                              (const block_q8_K *)act, nc, y + r);
+                              (const block_q8_K *)acts[0], nc, y + r);
         }
-        for (; r < r1; r++, row += w->row_bytes) y[r] = dot_row(w->type, row, act, nc);
+        for (; r < r1; r++, row += w->row_bytes) y[r] = dot_row(w->type, row, acts[0], nc);
         return 1;
     }
     // several tokens: each weight row is read from memory once and used for all of them
     for (; r < r1; r++, row += w->row_bytes) {
         switch (w->type) {
-            case PSW_IQ2_XS: dot_iq2_xs_mt((const block_iq2_xs *)row, act, astride, nt, nc, y + r, ldy); break;
-            case PSW_Q5_K: dot_q5_K_mt((const block_q5_K *)row, act, astride, nt, nc, y + r, ldy); break;
-            case PSW_Q6_K: dot_q6_K_mt((const block_q6_K *)row, act, astride, nt, nc, y + r, ldy); break;
+            case PSW_IQ2_XS: dot_iq2_xs_mt((const block_iq2_xs *)row, acts, nt, nc, y + r, ldy); break;
+            case PSW_Q5_K: dot_q5_K_mt((const block_q5_K *)row, acts, nt, nc, y + r, ldy); break;
+            case PSW_Q6_K: dot_q6_K_mt((const block_q6_K *)row, acts, nt, nc, y + r, ldy); break;
             case PSW_Q8_0: dot_q8_0_mt((const block_q8_0 *)row, act, astride, nt, nc, y + r, ldy, dq); break;
             case PSW_IQ4_NL: dot_iq4_nl_mt((const block_iq4_nl *)row, act, astride, nt, nc, y + r, ldy, dq); break;
             case PSW_Q4_0: dot_q4_0_mt((const block_iq4_nl *)row, act, astride, nt, nc, y + r, ldy, dq); break;
             default:
-                for (int t = 0; t < nt; t++) y[t * ldy + r] = dot_row(w->type, row, act + t * astride, nc);
+                for (int t = 0; t < nt; t++) y[t * ldy + r] = dot_row(w->type, row, acts[t], nc);
         }
     }
     return 1;

@@ -94,4 +94,42 @@ void run_kernel_bench(model *m, int reps) {
     }
     for (int i = 0; i < 6; i++)
         for (int nt = 1; nt <= 4; nt++) run_set(&sets[i], reps, nt);
+
+    // the gate/up step of decoding: one dispatch per layer with the dense gate and up and 8 expert slices
+    const int E = (int)m->hp.n_embd, n_ffe = (int)m->hp.n_ff_exp;
+    float *x = (float *)malloc(sizeof(float) * E), *y = (float *)malloc(sizeof(float) * 32 * 2 * n_ffe);
+    for (int j = 0; j < E; j++) x[j] = (float)((j * 7919 % 2003) - 1001) / 1001.0f;
+    for (int mode = 0; mode < 3; mode++) {  // 0: dense + experts, 1: experts only, 2: dense only
+        double best = 1e9, bytes = 0;
+        for (int r = 0; r < reps * 4; r++) {
+            bytes = 0;
+            const double t0 = now_s();
+            for (int il = 0; il < (int)m->hp.n_layer; il++) {
+                layer *L = &m->L[il];
+                weight eg[8];
+                mv_item it[10];
+                int n = 0;
+                if (mode != 1) {
+                    it[n++] = (mv_item){&L->ffn_gate, x, y + (size_t)16 * 2 * n_ffe};
+                    it[n++] = (mv_item){&L->ffn_up, x, y + (size_t)24 * 2 * n_ffe};
+                }
+                for (int k = 0; mode != 2 && k < 8; k++) {
+                    eg[k] = L->gate_up_exps;
+                    eg[k].nrows = 2 * n_ffe;
+                    eg[k].data += (size_t)((il * 37 + k * 16) % 128) * eg[k].nrows * eg[k].row_bytes;
+                    it[n++] = (mv_item){&eg[k], x, y + (size_t)k * 2 * n_ffe};
+                }
+                for (int k = 0; k < n; k++) bytes += (double)it[k].w->nrows * it[k].w->row_bytes;
+                matvec_multi(it, n);
+            }
+            const double dt = now_s() - t0;
+            if (dt < best) best = dt;
+        }
+        static const char *names[3] = {"decode gate/up (dense + 8 experts)", "decode gate/up, experts only",
+                                       "decode gate/up, dense only"};
+        printf("%-34s       %8.1f MB  best %7.2f ms  %6.1f GB/s\n", names[mode], bytes / 1e6, best * 1e3,
+               bytes / best / 1e9);
+    }
+    free(x);
+    free(y);
 }

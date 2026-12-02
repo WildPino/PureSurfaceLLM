@@ -36,7 +36,7 @@ static void run_chunk(const mv_chunk *c) {
         for (int64_t r = c->r0; r < c->r1; r++) {
             const uint8_t *row = it->w->data + (size_t)r * it->w->row_bytes;
             for (int t = 0; t < nt; t++) {
-                const float *x = it->x + t * ldx;
+                const float *x = it->x + (it->rows ? it->rows[t] : t) * ldx;
                 it->y[t * ldy + r] = it->w->type == 0 ? vec_dot_f32((const float *)row, x, (int)it->w->ncols)
                                                       : dot_row_ref(it->w->type, row, x, it->w->ncols);
             }

@@ -61,8 +61,7 @@ static float *alloc_f32(size_t n) {
 // buffers of the batched forward pass, [token][...] unless noted; all float pointers, freed as an array
 struct batch_scratch {
     float *x, *h, *q, *k, *v, *att, *a, *x1, *mlp_g, *mlp_u, *mlp, *moe_in, *router_in, *router_logits, *moe;
-    float *gx;      // [token, expert slot] grouped by expert: the expert inputs
-    float *eg;      // same order: gate/up outputs, then GEGLU in the first half
+    float *eg;      // [token, expert slot] grouped by expert: gate/up outputs, then GEGLU in the first half
     float *ed;      // same order: down outputs
     float *logits;  // [PSL_MAX_LOGITS][n_vocab]
 };
@@ -598,7 +597,6 @@ static void batch_alloc(model *m) {
     b->router_in = alloc_f32(B * E);
     b->router_logits = alloc_f32(B * hp->n_expert);
     b->moe = alloc_f32(B * E);
-    b->gx = alloc_f32(BK * E);
     b->eg = alloc_f32(BK * 2 * hp->n_ff_exp);
     b->ed = alloc_f32(BK * E);
     b->logits = alloc_f32((size_t)PSL_MAX_LOGITS * hp->n_vocab);
@@ -627,6 +625,7 @@ const float *model_forward_batch(model *m, const int *tokens, int n, int pos0, i
     PROF(11);
 
     static int idx[PSL_MAX_BATCH][16], count[256], start[256], order[PSL_MAX_BATCH * 16];
+    static int tok_of[PSL_MAX_BATCH * 16];  // grouped (token, slot) rows: the token of each
     static float wsel[PSL_MAX_BATCH][16];
     static weight eg[256], ed[256];
     static mv_item it[2 + 256];
@@ -698,13 +697,13 @@ const float *model_forward_batch(model *m, const int *tokens, int n, int pos0, i
             memcpy(fill, start, sizeof(int) * n_exp);
             for (int t = 0; t < n; t++)
                 for (int i = 0; i < n_used; i++) order[t * n_used + i] = fill[idx[t][i]]++;  // row of (t, i)
+            for (int t = 0; t < n; t++)
+                for (int i = 0; i < n_used; i++) tok_of[order[t * n_used + i]] = t;
         }
         for (int t = 0; t < n; t++) {
             const float *x1 = b->x1 + (size_t)t * E;
             rmsnorm(b->h + (size_t)t * E, x1, L->ffn_norm, E, eps);
-            float *mi = b->moe_in + (size_t)t * E;
-            rmsnorm(mi, x1, L->pre_ffw_norm_2, E, eps);
-            for (int i = 0; i < n_used; i++) memcpy(b->gx + (size_t)order[t * n_used + i] * E, mi, sizeof(float) * E);
+            rmsnorm(b->moe_in + (size_t)t * E, x1, L->pre_ffw_norm_2, E, eps);
         }
         PROF(5);
 
@@ -717,7 +716,9 @@ const float *model_forward_batch(model *m, const int *tokens, int n, int pos0, i
             eg[e] = L->gate_up_exps;
             eg[e].nrows = 2 * n_ffe;
             eg[e].data = L->gate_up_exps.data + (size_t)e * eg[e].nrows * eg[e].row_bytes;
-            it[n_it++] = (mv_item){&eg[e], b->gx + (size_t)start[e] * E, b->eg + (size_t)start[e] * 2 * n_ffe, count[e]};
+            // the expert reads its tokens' rows of moe_in, quantized once for all experts
+            it[n_it++] = (mv_item){&eg[e], b->moe_in, b->eg + (size_t)start[e] * 2 * n_ffe, count[e], 0, 0,
+                                   tok_of + start[e]};
         }
         matvec_multi(it, n_it);
         PROF(6);

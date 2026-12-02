@@ -1,13 +1,16 @@
 # Text in, text out with the PureSurface engine. The prompt is wrapped in the Gemma 4 chat template and tokenized
-# with llama.cpp's tokenizer (vocabulary only, read from the GGUF); generation runs in build\psl.exe.
+# with llama.cpp's tokenizer (vocabulary only, read from the GGUF); generation runs in build\psl.exe, with the MTP draft
+# head when its .psw is there (the output is the same greedy text either way, only faster).
 #
-#   powershell -File tools\psl.ps1 -Prompt "What is the capital of Italy?" [-N 512] [-NoThink] [-Threads 8]
+#   powershell -File tools\psl.ps1 -Prompt "What is the capital of Italy?" [-N 512] [-NoThink] [-Threads 10] [-NoMtp]
 param(
     [Parameter(Mandatory = $true)][string]$Prompt,
     [int]$N = 512,
-    [int]$Threads = 8,
+    [int]$Threads = 10,
     [switch]$NoThink,
-    [string]$Model = "models\gemma-4-26B-A4B-it-UD-Q2_K_XL"
+    [switch]$NoMtp,
+    [string]$Model = "models\gemma-4-26B-A4B-it-UD-Q2_K_XL",
+    [string]$Head = "models\mtp-gemma-4-26B-A4B-it-Q4_0.psw"
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot
@@ -16,4 +19,6 @@ if ($NoThink) { $text += "<|channel>thought`n<channel|>" }
 $ids = Join-Path $env:TEMP "psl-prompt-ids.txt"
 & (Join-Path $root "build\llama-dump.exe") -m (Join-Path $root "$Model.gguf") -p $text --raw --tokens --tokens-out $ids 2>$null | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "tokenization failed" }
-& (Join-Path $root "build\psl.exe") -m (Join-Path $root "$Model.psw") --tokens-file $ids -n $N -t $Threads --ctx 8192 --text
+$mtp = @()
+if (-not $NoMtp -and (Test-Path (Join-Path $root $Head))) { $mtp = @("--mtp", (Join-Path $root $Head)) }
+& (Join-Path $root "build\psl.exe") -m (Join-Path $root "$Model.psw") --tokens-file $ids -n $N -t $Threads --ctx 8192 --text @mtp

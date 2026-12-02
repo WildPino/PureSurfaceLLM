@@ -41,14 +41,31 @@ static DWORD WINAPI worker(LPVOID p) {
     }
 }
 
+// Opts a thread out of Windows power throttling (EcoQoS), which otherwise may run a process without a foreground
+// window at lower clocks.
+static void no_power_throttling(HANDLE thread) {
+    THREAD_POWER_THROTTLING_STATE st = {THREAD_POWER_THROTTLING_CURRENT_VERSION,
+                                        THREAD_POWER_THROTTLING_EXECUTION_SPEED, 0};
+    SetThreadInformation(thread, ThreadPowerThrottling, &st, sizeof st);
+}
+
 void pool_init(int n) {
     if (n < 1) n = 1;
     if (n > MAX_THREADS) n = MAX_THREADS;
     P.n = n;
     atomic_store(&P.gen, 0);
     atomic_store(&P.quit, 0);
+    // every parallel region waits for its slowest thread, so a worker preempted by another process stalls them all:
+    // run above normal priority, and never at reduced clocks
+    PROCESS_POWER_THROTTLING_STATE ps = {PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                                         PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0};
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &ps, sizeof ps);
+    SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+    no_power_throttling(GetCurrentThread());
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     for (int i = 1; i < n; i++) {
         P.threads[i] = CreateThread(NULL, 0, worker, (LPVOID)(intptr_t)i, 0, NULL);
+        no_power_throttling(P.threads[i]);
         SetThreadPriority(P.threads[i], THREAD_PRIORITY_ABOVE_NORMAL);
     }
 }

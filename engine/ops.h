@@ -10,6 +10,7 @@ typedef struct {
     float *y;          // [n][ldy], ldy >= w->nrows
     int n;             // number of input rows (tokens); 0 means 1
     int64_t ldx, ldy;  // row strides of x and y; 0 means w->ncols / w->nrows
+    const int *rows;   // when set, token t reads row rows[t] of x (its quantized copy is shared with other items)
 } mv_item;
 
 // y_t = W x_t for every item and token, all rows of all items split across the thread pool in one dispatch.
