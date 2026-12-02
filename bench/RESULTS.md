@@ -111,6 +111,9 @@ compute at full load).
 **No meaningful throttling**: after a short initial burst, throughput settles ~6% lower and stays flat for 10 minutes.
 We optimize for the steady state (~72 t/s here).
 
+**Revised in P3.3**: this holds for compute-bound work only. Under sustained decode, which is bandwidth bound, the
+memory bandwidth halves after a few minutes (112 → 51 GB/s).
+
 ### P0.5 — NEON ternary GEMV microbenchmark (2026-11-30)
 
 [`bench/ternary/tgemv.c`](ternary/tgemv.c): a first, straightforward kernel. 2 bits per trit in our own interleaved
@@ -450,3 +453,188 @@ Not yet done, in order of expected gain:
 - **Decode ≥ the llama.cpp baseline: met**, +15% warm (P2.2).
 - **≥ 85% of the bandwidth: not met** (57%). Remaining work listed in P2.2; MTP (Phase 3) multiplies whatever this
   reaches.
+
+## Phase 3
+
+### P3.1 — Batched forward pass and multi-token kernels (2026-12-02)
+
+`model_forward_batch` runs n consecutive tokens as one batch: each weight matrix is read once for all of them, and the
+experts take the tokens routed to them, grouped by expert (the activations are quantized once per token and the
+expert kernels read them through a row index, no copies). It serves prompt prefill and MTP verification. The per-token
+arithmetic is the same as the one-token path: on the 722-position G2 sequence fed in batches of 8, every argmax and
+every printed logit matches the one-token run exactly (721/721 lines).
+
+The row kernels decode each weight block once and use it for up to 4 tokens. Weight-read time for 1–4 tokens
+(`psl --bench`, 10 threads, cool machine, large weight sets, ms):
+
+| Weights | Type | 1 token | 2 | 3 | 4 |
+|---|---|---:|---:|---:|---:|
+| LM head | Q5_K | 4.5 | 4.6 | 5.0 | 7.1 |
+| attn_q + attn_output | Q5_K | 5.0 | 5.2 | 5.8 | 8.0 |
+| attn_k | Q6_K | 1.1 | 1.2 | 1.4 | 1.8 |
+| dense ffn_down | Q8_0 | 1.7 | 1.7 | 1.7 | 1.7 |
+| expert gate_up | IQ2_XS | 11.1 | 14.7 | 17.9 | 20.7 |
+| expert down | IQ4_NL | 5.3 | 6.6 | 6.7 | 7.9 |
+
+Up to 3 tokens cost about the same as one for every type but IQ2_XS, whose decoding is compute bound (P2.2). Getting
+there took: the Q8_0 activation scales precomputed as floats (one vector multiply gives every token's scale), the Q5_K
+scales and mins unpacked with 32-bit masks, and the mins applied with one vector dot over the activation sums. The
+first version cost 3× for 4 tokens on Q5_K.
+
+Other findings:
+- **10 threads beat 8 now**: decode 28.7 vs 25.8 t/s (cool). With the kernels reading at full bandwidth the bus is no
+  longer the only limit, and IQ2_XS (compute bound) scales with cores. The process also opts out of Windows power
+  throttling (EcoQoS) and runs above normal priority: every parallel region waits for its slowest thread.
+- The final softcap (`tanh` over 262,144 logits) took ~2 ms per row; with only the argmax needed (it is monotonic) it is
+  skipped.
+- The decode gate/up step (dense Q5_K + 8 IQ2_XS experts per layer, one dispatch) costs the sum of its parts: 8.2 ms
+  = 5.8 (experts) + 2.6 (dense) per token over 30 layers. Mixing types in a dispatch costs nothing; IQ2_XS compute is
+  the limit.
+- A 64K-entry IQ2_XS table (grid and signs of every 16-bit code) was tried again: 36 vs 52 GB/s. Two loads from L1
+  beat one load from L2.
+
+### P3.2 — MTP speculative decoding (2026-12-02)
+
+The draft head is Gemma 4 26B-A4B's assistant model (`gemma4-assistant`, 4 layers, hidden 1024, Q4_0, 236 MB),
+converted to `.psw` like the main model. It has no KV cache: its query-only attention reads the main model's cache
+(its sliding-window layers read layer 28, its global layer reads layer 29). A step:
+1. draft up to K tokens with the head: the first from the main model's post-norm hidden state at the last position,
+   the next ones from the head's own output state, all at the same position; stop early when the head's probability
+   of its token is below P;
+2. verify the last token + the drafts in one batched forward pass of the main model;
+3. accept the drafts up to the first mismatch with the main model's argmax, plus the main model's own next token.
+
+The output is exactly the main model's greedy output: checked on every benchmark run below (`tools/mtp_bench.py`
+fails if one byte differs between the plain and the MTP runs).
+
+Verification cost by batch size (`psl --verify-bench`, 16 positions × 3 rounds, sizes interleaved, ms; the second row
+after the expert kernels read the activations through a row index instead of copies, on a warmer machine):
+
+| Tokens verified | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| copies | 35.0 | 46.8 | 61.3 | 77.7 | 99.3 | 113.9 | 128.6 | 148.2 |
+| row index | 39.7 | 48.7 | 58.5 | 69.6 | 87.2 | 98.9 | 111.0 | 126.1 |
+
+Each extra token costs ~25% of a single token (it was ~40%): the dense weights are nearly free, the experts are not
+(each token brings ~5 experts per layer the others did not pick) and IQ2_XS is compute bound. A draft step costs
+~2.9 ms; the head's 262,144-token LM head is 151 of its 236 MB.
+
+Speedup on 5 chat prompts (Italian, English, code; no thinking; 256 tokens), `tools/mtp_bench.py --pairs 3`. Each
+prompt runs in one process whose repetitions alternate plain and MTP decoding (the first pair is a warm-up), so both
+are measured in the same thermal state (P3.3); the speedup is the mean ratio over the pairs. K:P = up to K drafts,
+stop below head probability P.
+
+| Prompt | 2:0.8 plain → MTP t/s (×), accepted, tokens/step | 3:0.85 plain → MTP t/s (×), accepted, tokens/step |
+|---|---:|---:|
+| Spiegami in modo semplice come funziona la fotosintesi. | 23.2 → 27.4 (×1.19), 83%, 1.87 | 19.7 → 26.4 (×1.35), 80%, 2.03 |
+| Scrivi una breve email al mio capo per chiedere un giorno di ferie… | 16.8 → 21.4 (×1.27), 76%, 1.74 | 16.4 → 20.7 (×1.27), 69%, 1.84 |
+| Write a Python function that reads a CSV file… | 16.9 → 26.7 (×1.58), 82%, 2.39 | 16.8 → 26.4 (×1.58), 83%, 2.75 |
+| Quali sono le differenze principali tra TCP e UDP?… | 17.6 → 26.3 (×1.50), 86%, 2.13 | 17.5 → 27.4 (×1.56), 83%, 2.44 |
+| Implement binary search in C and explain its complexity. | 17.7 → 29.0 (×1.64), 87%, 2.46 | 17.6 → 29.6 (×1.68), 80%, 2.84 |
+| **all** | **×1.43** (18.2 → 25.9), 83% | **×1.49** (17.5 → 25.7), 79% |
+
+Raw: `bench/raw/p3-mtp-ab-2_0.8-3_0.85.md`. The machine was hot for most of the run (plain decode ~17 t/s instead of
+~28, P3.3), so these ratios are the hot ones; cool, MTP gains less on prose (P3.3). **3:0.85 is the default**
+(`psl --mtp head.psw`). Prose gains least (×1.3: the head guesses wording less well), code most (×1.6–1.7, up to 2.8
+tokens per step). On a cool machine the CSV prompt decodes at 45 t/s with MTP.
+
+### P3.3 — Sustained decode: the memory bandwidth halves when hot (2026-12-02)
+
+During Phase 3 the same benchmark gave very different speeds from one run to the next. The cause is thermal: under
+sustained decode the Surface's memory bandwidth drops by half and stays there. P0.4 saw no throttling because it
+measured prefill on a smaller model, which is compute bound; decode is bandwidth bound and is hit fully.
+
+Measurement: after 5 minutes idle, one `psl --ab` process alternating plain and MTP decoding (Italian prose prompt,
+256 tokens per run, MTP 3:0.85 with the 32k draft vocabulary) for 12 minutes, with the kernel benchmark before and
+after. Raw: `bench/raw/p3-thermal-sustained-ab.txt`.
+
+| Time | Plain t/s, mean (min–max) | MTP t/s, mean (min–max) | MTP / plain |
+|---|---:|---:|---:|
+| 0–65 s | 32.1 (32.0–32.2) | 40.3 (38.4–41.7) | ×1.26 |
+| 65–240 s | 19.5 (17.4–25.9) | 31.6 (25.5–34.8) | ×1.62 |
+| 240–460 s | 21.2 (17.1–24.1) | 32.1 (25.0–39.1) | ×1.51 |
+| 460–750 s | **17.2** (16.4–17.5) | **24.7** (24.2–25.0) | ×1.44 |
+
+LM head kernel (Q5_K, 508 MB): 112.3 GB/s before, **50.7 GB/s** after. After 5 minutes idle it is back to ~114 GB/s.
+No page faults are involved (the counters stay at 0 in the warm runs).
+
+Findings:
+- **Three regimes**: about a minute at full speed, then several minutes of oscillation, then a steady state at
+  ~55% of the cool speed after ~8 minutes.
+- **A chat answer lives in the first regime**: 500 tokens take 12–20 s, and the pauses between turns let the chip
+  cool. Continuous generation for minutes (long documents, batch jobs) runs at the steady-state speed.
+- **MTP gains more when hot** (×1.44–1.6 vs ×1.26): cool, the verification of extra tokens is limited by IQ2_XS
+  compute (P3.1); hot, everything waits on the bus, and a verified token reuses bytes already read.
+- Benchmarks of separate runs are not comparable on this machine. `tools/mtp_bench.py` and `tools/g3_bench.py` compare
+  engines and settings inside the same thermal state.
+
+### P3.4 — Reduced draft vocabulary (FR-Spec) (2026-12-02)
+
+Where a draft step goes (cool, full vocabulary, ms per step): LM head + post-projection 1.5, the 4 FFNs 0.8, attention
+projections and norms 0.4, attention over the main model's cache 0.1, pre-projection 0.06; then ~0.7 more in
+`psl` for the argmax and the probability (softmax) over 262,144 logits. The LM head and the work over its output are
+two thirds of the step.
+
+`tools/draft_vocab.py` runs the main model on 40 chat prompts (Italian, English, code; some with thinking; disjoint from
+the benchmark prompts) and ranks the token ids it generates by count: 12,387 tokens, 3,642 distinct. Ids never seen
+follow in id order. `psl --draft-vocab data/gemma4-draft-vocab.txt --draft-n N` keeps the head's LM head rows of the
+first N ids only (Q4_0 rows copied at load: 18.9 MB for 32k instead of 151 MB). The output does not change: every
+draft is still verified by the main model.
+
+Same benchmark as P3.2 (2 pairs per prompt, hot machine). Raw: `bench/raw/p3-mtp-ab-draft-vocab.md`.
+
+| Prompt | 3:0.85, full vocabulary | 16k | 32k |
+|---|---:|---:|---:|
+| Spiegami in modo semplice come funziona la fotosintesi. | ×1.45, 80% | ×1.44, 72% | ×1.44, 73% |
+| Scrivi una breve email al mio capo… | ×1.31, 69% | ×1.33, 72% | ×1.32, 73% |
+| Write a Python function that reads a CSV file… | ×1.68, 83% | ×1.81, 85% | ×1.81, 83% |
+| Quali sono le differenze principali tra TCP e UDP?… | ×1.57, 83% | ×1.48, 73% | ×1.52, 79% |
+| Implement binary search in C… | ×1.71, 80% | ×1.78, 78% | ×1.83, 80% |
+| **all** | **×1.54**, 79% | **×1.57**, 76% | **×1.58**, 78% |
+
+32k ids gain ~3% overall and are the default in `tools/psl.ps1`. Code gains most (×1.68 → ×1.81); Italian prose loses
+a little acceptance on the list prompt: the 40-prompt corpus is small, and the id-order fill is a poor guess for
+Italian. A larger generated corpus would close that. A first try with the plain first 32k ids (no counts) dropped
+acceptance from 80% to 58% on the code prompt.
+
+### P3.5 — Against the llama.cpp baseline, same thermal state (2026-12-02)
+
+`tools/g3_bench.py`: 10 rounds, each one llama.cpp `llama-bench` tg128 (stock, CPU, 8 threads as in P2.2; warm-up + 5
+repetitions, the last 3 kept) followed at once by psl on one of the 5 chat prompts (plain, MTP, plain, MTP; the
+second pair kept; MTP with 3:0.85 and the 32k draft vocabulary). The two engines read different files (`.gguf`,
+`.psw`) that do not both fit in RAM, so each process first pages its weights back in; the kept runs are past that.
+Raw: `bench/raw/p3-g3-llama-vs-psl.md`.
+
+| Round | Prompt | llama.cpp tg128 | psl plain | psl MTP | MTP / llama.cpp |
+|---:|---|---:|---:|---:|---:|
+| 1 | Spiegami in modo semplice come funziona la fotosintesi. | 22.1 | 14.3 | 22.5 | ×1.02 |
+| 2 | Scrivi una breve email al mio capo… | 14.4 | 16.7 | 22.8 | ×1.58 |
+| 3 | Write a Python function that reads a CSV file… | 15.3 | 16.8 | 29.4 | ×1.92 |
+| 4 | Quali sono le differenze principali tra TCP e UDP?… | 16.3 | 16.9 | 24.9 | ×1.53 |
+| 5 | Implement binary search in C… | 17.3 | 16.6 | 29.3 | ×1.70 |
+| 6 | Spiegami in modo semplice come funziona la fotosintesi. | 16.2 | 16.9 | 23.7 | ×1.47 |
+| 7 | Scrivi una breve email al mio capo… | 17.4 | 16.9 | 22.6 | ×1.30 |
+| 8 | Write a Python function that reads a CSV file… | 14.5 | 16.9 | 30.2 | ×2.08 |
+| 9 | Quali sono le differenze principali tra TCP e UDP?… | 15.8 | 17.0 | 25.2 | ×1.60 |
+| 10 | Implement binary search in C… | 17.3 | 16.5 | 28.1 | ×1.62 |
+| | **mean** | | | | **×1.58** (plain ×1.01) |
+
+Round 1 caught llama.cpp on a still cool machine and psl after it had heated it; from round 2 on both run hot.
+**Hot, psl's plain decode is no faster than llama.cpp** (×1.01). Both slow down (llama.cpp 22.2 → ~16 t/s, psl
+28.7 → ~17); psl, which used more of the bus when cool, loses more, and its +29% lead disappears. MTP is what remains:
+**×1.58 over llama.cpp in the same thermal state**, from ×1.30 (an e-mail in Italian) to ×2.08 (Python).
+
+## Gate G3 — status (2026-12-02)
+
+Criterion: on real Italian chats and code, effective speed ≥ 1.5× the G0 baseline, with output identical to
+non-speculative (greedy) decoding.
+
+- **Output identical: met.** Every MTP run in P3.2–P3.5 produced the same bytes as plain decoding.
+- **≥ 1.5× the baseline, same thermal state: met**, ×1.58 over stock llama.cpp over 10 rounds (P3.5); per prompt
+  ×1.30–2.08, Italian prose lowest.
+- **Against the G0 number itself** (llama.cpp 22.2 t/s, measured cool): psl with MTP decodes at ~40 t/s cool (×1.8),
+  which is the regime of a chat answer; in the steady state of continuous generation it decodes at 24.7 t/s (×1.11),
+  because the bandwidth halves (P3.3) and the cool baseline does not account for that.
+
+The thermal finding was not known when the gate was written. Proposed reading: compare in the same thermal state
+(P3.5), as the speeds of different thermal states differ by up to 2×. Awaiting sign-off.

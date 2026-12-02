@@ -66,13 +66,21 @@ llama.cpp (+15%), 57% of the bandwidth. The restated criterion needs sign-off.
 
 ## Phase 3 — Decode multipliers (days 10–16)
 
-- [ ] Speculative decoding with the **MTP head** (draft 1–3 tokens, batched verification).
-- [ ] Reduced vocabulary (~32k most frequent tokens) for the draft only (FR-Spec): drafting becomes nearly free.
+- [x] Speculative decoding with the **MTP head** (draft up to 3 tokens while the head is confident, batched
+      verification): ×1.49 over plain decoding on chat prompts, output identical (P3.2).
+- [x] Batched forward pass and multi-token kernels (P3.1), used for verification and prefill.
+- [x] Reduced vocabulary (32k most frequent tokens) for the draft only (FR-Spec): +3% (P3.4).
 - [ ] Q8 KV cache.
-- [ ] Final quantization mix from Phase 1 (if B).
+- [x] Final quantization mix from Phase 1: UD-Q2_K_XL as shipped (P1.5–P1.6).
 
 **Gate G3 (= MVP, end of week 2)**: on real Italian chats and code, **effective speed ≥ 1.5× the G0 baseline** with
 output identical to non-speculative decoding (greedy) or statistically equivalent (sampling).
+
+**Status 2026-12-02** ([bench/RESULTS.md](../bench/RESULTS.md), P3.1–P3.5): output identical with MTP on every run;
+×1.58 over stock llama.cpp measured in the same thermal state. Under sustained load the memory bandwidth halves
+(P3.3), so speeds from different thermal states differ by up to 2×: cool, psl with MTP decodes at ~40 t/s (×1.8 the
+G0 number), in the steady state of continuous generation at 24.7 t/s (×1.11). Proposed reading of the gate: same
+thermal state. Awaiting sign-off.
 
 ## Phase 4 — Prefill and long context (days 15–23)
 
@@ -117,7 +125,7 @@ transformers in fp16, which risks overflows on Qwen/Gemma.
 | Risk | Impact | Mitigation |
 |---|---|---|
 | Real bandwidth of the 10-core part lower than expected | speed | measured in G0 before anything else |
-| Surface thermal throttling | sustained speed | 10-minute test in G0; optimize for the steady state |
+| Surface thermal throttling | sustained speed | 10-minute test in G0; P3.3: bandwidth halves under sustained decode, compare in the same thermal state |
 | RAM taken by Windows and apps | crashes / swapping | ≤ 8.5 GB budget, mmap, measured allocations |
 | DeltaNet kernel is new with few references | correctness | llama.cpp/HF oracle, layer by layer |
 | Ternary GEMV compute-bound on 128-bit NEON | speed | microbenchmark in G0 before committing |

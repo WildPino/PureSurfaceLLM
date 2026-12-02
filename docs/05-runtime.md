@@ -75,6 +75,8 @@ Consequences:
 4. **MTP is cheap.** The Gemma MTP draft (`gemma4-assistant`, 0.24 GB Q4_0) costs ~7% of a main-model token. During
    verification of k draft tokens the always-read 2.58 GB is read once. The experts are the union over the k tokens
    (worst case 8k per layer). So verification of 4 drafts costs roughly 2.6 + 1.5 ≈ 4 GB instead of 4 × 3.2 GB.
+   Measured in P3.2: a draft step costs ~2.9 ms (~8% of a token), and each verified token beyond the first ~25% of a
+   token, the expert gate/up (IQ2_XS, compute bound) being most of it.
 
 ## Engine plan
 
@@ -89,7 +91,8 @@ Consequences:
 - **Kernels (CPU, NEON, Phase 2–3)**: GEMV for the types of the target mix (UD-Q2_K_XL: IQ2_XS, IQ3_XXS, IQ4_NL
   through codebook lookups with `TBL`; Q5_K, Q6_K, Q8_0), with on-the-fly
   int8 activations and `SDOT`. Fused RMSNorm + quantize-activation, fused gate/up + GELU, expert down + weighted
-  accumulate. A persistent pool of ~8 threads, split across output rows (P0.3/P0.5: 8 threads saturate the bus).
+  accumulate. A persistent pool of 10 threads, work split by bytes (P0.3/P0.5: 8 threads saturate the bus; with the
+  Phase 3 kernels 10 are faster, P3.1).
 - **Attention**: decode attention over at most 1024 positions on 25 layers and up to 32k on 5 layers with 2 KV heads.
   In bytes this is small next to the weights (~0.9 GB of KV at 32k against 2.35 GB of weights per token), but not in
   compute: f32 attention costs ~1 µs per cached position per layer on one core (P2.2), ~40 ms per token at 32k on the

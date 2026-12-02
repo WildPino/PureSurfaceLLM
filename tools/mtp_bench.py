@@ -6,9 +6,10 @@ The Surface's memory bandwidth drops by up to half when the chip is hot, so spee
 comparable; consecutive plain / MTP runs are. The first pair is a warm-up (page faults); the speedup is the mean
 ratio over the other pairs. The generated text must be the same in every repetition.
 
-    python tools/mtp_bench.py [--n 256] [--confs 2,3:0.85] [--pairs 3] [--threads 10]
+    python tools/mtp_bench.py [--n 256] [--confs 3:0.85,3:0.85:16384] [--pairs 3] [--threads 10]
 
-A configuration is K (draft K tokens per step) or K:P (draft up to K, stopping below head probability P).
+A configuration is K (draft K tokens per step), K:P (draft up to K, stopping below head probability P; 0 never
+stops) or K:P:V (the same with the draft restricted to the first V ids of data/gemma4-draft-vocab.txt).
 """
 import argparse
 import os
@@ -20,6 +21,7 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODEL = os.path.join(ROOT, "models", "gemma-4-26B-A4B-it-UD-Q2_K_XL")
 HEAD = os.path.join(ROOT, "models", "mtp-gemma-4-26B-A4B-it-Q4_0.psw")
+VOCAB = os.path.join(ROOT, "data", "gemma4-draft-vocab.txt")
 PROMPTS = [
     "Spiegami in modo semplice come funziona la fotosintesi.",
     "Scrivi una breve email al mio capo per chiedere un giorno di ferie venerdì prossimo.",
@@ -36,11 +38,13 @@ def tokenize(text, path):
 
 def run_ab(ids, n, threads, conf, pairs):
     """Returns [(plain t/s, MTP t/s)] for the warm pairs, the MTP counters of the last run, the tokens per run."""
-    k, _, pmin = conf.partition(":")
+    k, _, rest = conf.partition(":")
+    pmin, _, vocab = rest.partition(":")
     cmd = [os.path.join(ROOT, "build", "psl.exe"), "-m", MODEL + ".psw", "--tokens-file", ids, "-n", str(n), "--text",
            "-r", str(2 * (pairs + 1)), "-t", str(threads), "--ab", "--mtp", HEAD, "--draft", k]
-    if pmin:
-        cmd += ["--p-min", pmin]
+    cmd += ["--p-min", pmin or "0"]
+    if vocab:
+        cmd += ["--draft-vocab", VOCAB, "--draft-n", vocab]
     p = subprocess.run(cmd, capture_output=True, check=True)
     out, err = p.stdout, p.stderr.decode("utf-8", "replace")
     reps = 2 * (pairs + 1)
@@ -54,9 +58,10 @@ def run_ab(ids, n, threads, conf, pairs):
 
 
 def main():
+    sys.stdout.reconfigure(encoding="utf-8")  # the tables use arrows and ×, also when redirected
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=256)
-    ap.add_argument("--confs", default="2,3:0.85")
+    ap.add_argument("--confs", default="3:0.85")
     ap.add_argument("--pairs", type=int, default=3)
     ap.add_argument("--threads", type=int, default=10)
     args = ap.parse_args()

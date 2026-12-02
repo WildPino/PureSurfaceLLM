@@ -11,10 +11,12 @@
 // PSL_MAX_LOGITS and prints every position, to compare the batched path with the one-token path.
 // --mtp head.psw drafts up to --draft K tokens per step with the MTP head and verifies them in one batched target
 // forward pass (greedy: the output is the target's own greedy sequence). --p-min P stops drafting at the first draft
-// token whose probability under the head is below P; --mtp-log prints those probabilities and the accepted count of
-// every step. --verify-bench times, after generation, batched forward passes of 1 .. PSL_MAX_LOGITS generated tokens
+// token whose probability under the head is below P (default 0.85; 0 always drafts K); --mtp-log prints those
+// probabilities and the accepted count of every step. --verify-bench times, after generation, batched forward passes of 1 .. PSL_MAX_LOGITS generated tokens
 // (the cost of verifying 0 .. PSL_MAX_LOGITS - 1 drafts). With --ab the repetitions (-r) alternate between plain
-// decoding and MTP, so that both are measured in the same thermal state.
+// decoding and MTP, so that both are measured in the same thermal state. --draft-vocab ids.txt [--draft-n N] restricts
+// the drafts to the first N token ids of the file (FR-Spec, tools/draft_vocab.py); the output does not change.
+// --ids-out f writes the generated token ids of the last repetition, one per line.
 // --text prints only the generated text (statistics go to stderr).
 // --bench measures the kernel throughput per weight type instead.
 // --ref uses the reference (dequantize + float) row kernels instead of the NEON ones.
@@ -162,10 +164,10 @@ static int on_logits(model *m, int p, int in, const float *logits, double dt, in
 }
 
 int main(int argc, char **argv) {
-    const char *path = NULL, *tokens = NULL, *dump_path = NULL, *mtp_path = NULL;
+    const char *path = NULL, *tokens = NULL, *dump_path = NULL, *mtp_path = NULL, *vocab_path = NULL, *ids_out = NULL;
     int n_gen = 0, threads = 10, ctx = 4096, ref = 0, quiet = 0, bench = 0, text = 0, n_done = 0, lock = 0, prefetch = 0, profile = 0,
-        warm = 0, reps = 1, batch = 1, batch_check = 0, n_draft = 3, mtp_log = 0, verify_bench = 0, ab = 0;
-    float p_min = 0.f;
+        warm = 0, reps = 1, batch = 1, batch_check = 0, n_draft = 3, mtp_log = 0, verify_bench = 0, ab = 0, draft_n = 0;
+    float p_min = 0.85f;  // P3.2: K = 3, P = 0.85 is the fastest setting measured
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         const char *v = i + 1 < argc ? argv[i + 1] : "";
@@ -203,6 +205,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--mtp-log")) mtp_log = 1;
         else if (!strcmp(a, "--verify-bench")) verify_bench = 1;
         else if (!strcmp(a, "--ab")) ab = 1;
+        else if (!strcmp(a, "--draft-vocab")) vocab_path = v, i++;
+        else if (!strcmp(a, "--draft-n")) draft_n = atoi(v), i++;
+        else if (!strcmp(a, "--ids-out")) ids_out = v, i++;
         else if (!strcmp(a, "--batch-check")) batch = PSL_MAX_LOGITS, batch_check = 1;
         else {
             fprintf(stderr, "unknown argument %s\n", a);
@@ -253,6 +258,22 @@ int main(int argc, char **argv) {
     if (mtp_path) {
         if (mtp_load(&d, mtp_path, &m) != 0) return 1;
         if (n_draft > PSL_MAX_LOGITS - 1) n_draft = PSL_MAX_LOGITS - 1;
+        if (vocab_path) {
+            FILE *vf = fopen(vocab_path, "r");
+            if (!vf) {
+                fprintf(stderr, "cannot open %s\n", vocab_path);
+                return 1;
+            }
+            int *ids = (int *)malloc(sizeof(int) * d.hp.n_vocab), n = 0;
+            while (n < (int)d.hp.n_vocab && (draft_n <= 0 || n < draft_n) && fscanf(vf, "%d", &ids[n]) == 1) n++;
+            fclose(vf);
+            if (mtp_set_vocab(&d, ids, n) != 0) {
+                fprintf(stderr, "bad draft vocabulary %s\n", vocab_path);
+                return 1;
+            }
+            free(ids);
+            fprintf(stderr, "draft vocabulary: %d tokens\n", n);
+        }
         fprintf(stderr, "MTP head %s, %d drafts per step\n", mtp_path, n_draft);
     }
     static float h_tgt[8192], h_dft[8192];
@@ -280,7 +301,8 @@ int main(int argc, char **argv) {
         DWORD faults0 = 0;
         int stop = 0, n_steps = 0, n_drafted = 0, n_accepted = 0;
         double t_draft = 0, t_verify = 0, t_gen0 = 0;
-        for (int pos = 0; pos < n_prompt + n_gen && pos < ctx && !stop;) {
+        int pos = 0;
+        for (; pos < n_prompt + n_gen && pos < ctx && !stop;) {
             // prompt tokens go in chunks of `batch`; --batch-check takes chunks of PSL_MAX_LOGITS with every logit
             int c = 1, all = 0;
             if (batch > 1 && pos < n_prompt) {
@@ -315,10 +337,11 @@ int main(int argc, char **argv) {
                 float pd[PSL_MAX_LOGITS];
                 for (int i = 0; i < K; i++) {
                     const float *lg = mtp_step(&d, &m, seq[i], pos, hin, h_dft);
-                    seq[i + 1] = argmax(lg, (int)d.hp.n_vocab);
+                    const int best = argmax(lg, d.n_out);
+                    seq[i + 1] = mtp_token(&d, best);
                     hin = h_dft;
                     if (p_min > 0 || mtp_log) {
-                        pd[i] = top_prob(lg, (int)d.hp.n_vocab, seq[i + 1]);
+                        pd[i] = top_prob(lg, d.n_out, best);
                         if (pd[i] < p_min) {
                             K = i;
                             break;
@@ -391,6 +414,14 @@ int main(int argc, char **argv) {
                 }
         }
         if (text) printf("\n");
+        if (ids_out && rep == reps - 1) {  // generated ids: the inputs after the prompt, then the last token
+            FILE *f = fopen(ids_out, "w");
+            if (f) {
+                for (int p = n_prompt; p < pos && p < 65536; p++) fprintf(f, "%d\n", hist[p]);
+                fprintf(f, "%d\n", tok);
+                fclose(f);
+            }
+        }
         fprintf(stderr, "prompt: %d tokens in %.2f s (%.1f t/s); generation: %d tokens, %.2f t/s\n", n_prompt, t_prompt,
                 t_prompt > 0 ? n_prompt / t_prompt : 0.0, n_done, n_done > 0 && t_gen > 0 ? n_done / t_gen : 0.0);
         if (mtp_path && n_steps > 0)

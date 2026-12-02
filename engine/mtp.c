@@ -58,6 +58,8 @@ int mtp_load(mtp *d, const char *path, const model *target) {
         else last_full = il;
     }
     d->tok_embd = mtp_weight(d, "token_embd.weight");
+    d->head = d->tok_embd;
+    d->n_out = (int)hp->n_vocab;
     d->pre_proj = mtp_weight(d, "nextn.pre_projection.weight");
     d->post_proj = mtp_weight(d, "nextn.post_projection.weight");
     d->output_norm = mtp_f32(d, "output_norm.weight");
@@ -110,7 +112,31 @@ int mtp_load(mtp *d, const char *path, const model *target) {
 void mtp_free(mtp *d) {
     float *b[] = {d->xh, d->x, d->h, d->q, d->att, d->a, d->x1, d->g, d->u, d->mlp, d->logits};
     for (size_t i = 0; i < sizeof b / sizeof b[0]; i++) _aligned_free(b[i]);
+    free(d->out_ids);
+    _aligned_free(d->head_buf);
     psw_close(&d->f);
+}
+
+int mtp_set_vocab(mtp *d, const int *ids, int n) {
+    const weight *te = &d->tok_embd;
+    if (n <= 0 || n > te->nrows) return -1;
+    uint8_t *hb = (uint8_t *)_aligned_malloc((size_t)n * te->row_bytes, 64);
+    int *oi = (int *)malloc(sizeof(int) * (size_t)n);
+    if (!hb || !oi) return -1;
+    for (int i = 0; i < n; i++) {
+        if (ids[i] < 0 || ids[i] >= te->nrows) return -1;
+        oi[i] = ids[i];
+        memcpy(hb + (size_t)i * te->row_bytes, te->data + (size_t)ids[i] * te->row_bytes, te->row_bytes);
+    }
+    free(d->out_ids);
+    _aligned_free(d->head_buf);
+    d->out_ids = oi;
+    d->head_buf = hb;
+    d->head = *te;
+    d->head.nrows = n;
+    d->head.data = hb;
+    d->n_out = n;
+    return 0;
 }
 
 const float *mtp_step(mtp *d, const model *target, int token, int pos0, const float *h_in, float *h_next) {
@@ -166,7 +192,7 @@ const float *mtp_step(mtp *d, const model *target, int token, int pos0, const fl
     }
 
     rmsnorm(d->h, d->x, d->output_norm, E, eps);
-    mv_item it[2] = {{&d->tok_embd, d->h, d->logits}, {&d->post_proj, d->h, h_next}};
+    mv_item it[2] = {{&d->head, d->h, d->logits}, {&d->post_proj, d->h, h_next}};
     matvec_multi(it, 2);
     return d->logits;
 }
