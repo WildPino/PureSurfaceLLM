@@ -20,7 +20,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1 all          # build\psl.exe 
 $env:PYTHONPATH = "C:\Develop\ext\llama.cpp\gguf-py"
 python tools\psw_convert.py models\gemma-4-26B-A4B-it-UD-Q2_K_XL.gguf models\gemma-4-26B-A4B-it-UD-Q2_K_XL.psw
 python tools\psw_convert.py models\mtp-gemma-4-26B-A4B-it-Q4_0.gguf models\mtp-gemma-4-26B-A4B-it-Q4_0.psw   # MTP draft head
-python tools	ok_export.py models\gemma-4-26B-A4B-it-UD-Q2_K_XL.gguf models\gemma-4-26B-A4B-it-UD-Q2_K_XL.tok   # tokenizer
+python tools\tok_export.py models\gemma-4-26B-A4B-it-UD-Q2_K_XL.gguf models\gemma-4-26B-A4B-it-UD-Q2_K_XL.tok   # tokenizer
 powershell -File tools\psl.ps1 -Prompt "What is the capital of Italy?" -N 256
 ```
 
