@@ -883,3 +883,61 @@ Cool, decode at 32k is 81% of empty context; hot it was 92% (P4.4). Cool, the we
 ~9 ms of attention at 32k (P4.4) weigh more against a ~31 ms step. The first run of the script measured the two
 decodes once each, back to back after the prefill, and got 69% (10.7 vs 15.5 t/s): the empty-context run landed in a
 faster moment of the oscillating hot regime (P3.3). Alternating rounds remove that.
+
+## Phase 6
+
+### P6.1 — IQ2_KS expert gate/up (2026-12-02)
+
+The expert gate/up tensors are IQ2_XS in 29 of 30 layers of UD-Q2_K_XL, and that kernel is compute bound (P2, 40–53
+GB/s): each 8 weights need two gathered loads from a 512-entry grid and a sign table. ik_llama.cpp's IQ2_KS
+(2.19 bpw: a 4-value table per 32 weights, chosen from two, and a 5-bit scale per 32) decodes with one `TBL` per 16
+weights. The test file keeps everything of UD-Q2_K_XL and replaces only those 29 tensors:
+
+1. `gemma-4-26B-A4B-it-Q8_0.gguf` quantized with ik_llama.cpp's `llama-quantize` (commit `e7742f5`, built for
+   Windows on ARM), `--custom-q "ffn_gate_up_exps=iq2_ks"`, with unsloth's importance matrix
+   (`imatrix_unsloth.gguf_file`, converted by `tools/imatrix_to_dat.py`); 28 minutes on the Surface.
+2. `tools/gguf_swap_experts.py` copies the 29 tensors into UD-Q2_K_XL byte for byte (the IQ3_XXS layer stays):
+   **10.33 GB** instead of 10.55 (sha256 `8af3f8d6…`), converted to .psw as usual.
+
+**Correctness.** The engine's IQ2_KS dequantization equals ik_llama.cpp's `to_float` exactly (rows from ik's
+quantizer and random rows); the NEON row kernel equals ik's `vec_dot_iq2_ks_q8_k` on ik's Q8_K activations up to float
+order (1e-4 on outputs of ~1e3); the 2–4-token kernels give the same bits as the one-token kernel; the GEMM matches the
+row kernels to 1e-7 (`--gemm-check`). Greedy output with MTP is identical to plain decoding.
+
+**Quality, KL divergence against Q8_0** (ik's `llama-perplexity`, 512-token chunks; raw: `bench/raw/p6-iq2ks-kl.md`). On a
+chat-formatted corpus — UD-Q3_K_XL's answers to 24 varied prompts, written in Gemma 4's chat markup, special tokens
+parsed (a local one-line change to `llama-perplexity`), 21 chunks, Q8_0 PPL 4.38:
+
+| Expert gate/up | PPL / Q8_0 | Mean KLD | 99th pct KLD | Same top token |
+|---|---:|---:|---:|---:|
+| IQ2_XS (UD-Q2_K_XL) | 1.046 ± 0.023 | 0.467 ± 0.023 | 7.99 | 86.3 ± 0.5% |
+| IQ2_KS | 1.087 ± 0.027 | 0.573 ± 0.027 | 9.84 | 84.7 ± 0.5% |
+
+On raw text (llama.cpp documentation and Python source, 20 chunks), where the instruct model is far from its training
+distribution (Q8_0 PPL 65; mainline llama.cpp gives the same PPL for UD-Q2_K_XL as ik_llama.cpp, so it is the text,
+not the engine): mean KLD 1.73 vs 1.93, same top token 72.9% vs 70.8%. Both corpora agree: **IQ2_KS moves the model
+about 20% further from Q8_0 than IQ2_XS** and changes the top token on 1.5–2 points more positions.
+
+**Speed.** Kernels (`--bench`, 10 threads; raw: `bench/raw/p6-psl-kernel-bench-{xs,ks}.txt`):
+
+| | IQ2_XS | IQ2_KS |
+|---|---:|---:|
+| expert gate/up, 4 layers, 1 token | 11.0 ms (53 GB/s) | 7.8 ms (71 GB/s) |
+| same, 4 tokens (MTP verification) | 20.7 ms | 15.1 ms |
+| decode gate/up step, 30 layers, experts only | 5.7 ms | 4.3 ms |
+| decode gate/up step, dense + experts | 8.2 ms | 6.7 ms |
+
+End to end, `tools/ab_models.py --rounds 6 --cool 60 --prefill` (each file after 60 s idle, order alternating, the
+G3 prompts, 256 tokens; raw: `bench/raw/p6-iq2ks-ab.md`):
+
+| | IQ2_XS | IQ2_KS | Ratio |
+|---|---:|---:|---:|
+| plain decode (t/s) | 32.9 | 35.1 | **×1.066** (×1.058–1.078) |
+| MTP decode (t/s) | 42.3 | 47.4 | ×1.13 mean, ×1.07 median |
+| 512-token prefill (t/s) | 230 | 247 | ×1.08 (×0.95–1.19) |
+
+The plain-decode gain is steady across rounds. The MTP ratio is less clean: the two files generate different text, so
+their acceptance rates differ (one round of IQ2_XS accepted few drafts, ×1.44); the median is the fair figure.
+
+**Task evals** (Kaggle, 502 items as P1.5, ik_llama.cpp CUDA server, both files on the same build; jobs
+`jobs/p6-iq2ks-*` and `jobs/p6-iq2xs-ik-*`): running.
