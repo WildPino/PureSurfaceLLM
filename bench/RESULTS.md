@@ -637,7 +637,10 @@ non-speculative (greedy) decoding.
   because the bandwidth halves (P3.3) and the cool baseline does not account for that.
 
 The thermal finding was not known when the gate was written. Proposed reading: compare in the same thermal state
-(P3.5), as the speeds of different thermal states differ by up to 2×. Awaiting sign-off.
+(P3.5), as the speeds of different thermal states differ by up to 2×.
+
+**Signed off (2026-12-02)** on that reading: with MTP ×1.86 llama.cpp cool (P5.2) and ×1.58 hot (P3.5), output
+identical.
 
 ## Phase 4
 

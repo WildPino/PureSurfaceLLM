@@ -79,7 +79,7 @@ reasoning three times shorter, did not outweigh that.
 | G0 | CPU bandwidth ≥ 80 GB/s; baselines | met: 105–119 GB/s |
 | G1 | one model chosen from measurements | signed off: Gemma 4 26B-A4B; mix UD-Q2_K_XL |
 | G2 | top-1 ≥ 99% vs llama.cpp; decode ≥ baseline, ≥ 85% of the bandwidth | top-1: met on the restated criterion (llama.cpp's own noise floor); decode +15%; bandwidth 57%, not met |
-| G3 | effective speed ≥ 1.5× the G0 baseline, output identical | with MTP ×1.86 llama.cpp cool and ×1.58 hot, same thermal state; identical output; awaiting sign-off |
+| G3 | effective speed ≥ 1.5× the G0 baseline, output identical | with MTP ×1.86 llama.cpp cool and ×1.58 hot, same thermal state; identical output; signed off |
 | G4 | prefill ≥ 2.5× baseline; 32k TTFT measured; decode at 32k ≥ 80% of empty | met: ×3.08–3.09; 318–339 s; 92% hot, 81% cool |
 | G5 | a week of daily use with no crashes; numbers reproducible with one script | script: `tools/final_bench.py` (P5.2); the week of use is open |
 

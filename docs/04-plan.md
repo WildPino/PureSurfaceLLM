@@ -80,7 +80,7 @@ output identical to non-speculative decoding (greedy) or statistically equivalen
 ×1.58 over stock llama.cpp measured in the same thermal state (hot), ×1.86 cool (P5.2). Under sustained load the memory bandwidth halves
 (P3.3), so speeds from different thermal states differ by up to 2×: cool, psl with MTP decodes at ~40 t/s (×1.8 the
 G0 number), in the steady state of continuous generation at 24.7 t/s (×1.11). Proposed reading of the gate: same
-thermal state. Awaiting sign-off.
+thermal state. **Signed off 2026-12-02** (×1.86 cool, ×1.58 hot, P5.2).
 
 ## Phase 4 — Prefill and long context (days 15–23)
 

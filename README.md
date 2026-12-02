@@ -3,7 +3,7 @@
 A **smart** local LLM with 32k context and a runtime written and tuned for **one** machine only: Surface Pro 11,
 Snapdragon X Plus X1P-64-100, 16 GB unified LPDDR5x. Portability is an explicit non-goal.
 
-## Status: Phase 5 — own engine on Gemma 4 26B-A4B (UD-Q2_K_XL): decode with MTP ×1.86 llama.cpp cool, ×1.58 hot (G3 awaiting sign-off); prefill ×3.09 llama.cpp; 32k context with an 8-bit KV cache (TTFT 320 s, decode at 32k 81–92% of empty context); OpenAI-compatible server. Gate G5 (a week of daily use) open. Summary: [docs/06-report.md](docs/06-report.md)
+## Status: Phase 5 — own engine on Gemma 4 26B-A4B (UD-Q2_K_XL): decode with MTP ×1.86 llama.cpp cool, ×1.58 hot (G3 signed off); prefill ×3.09 llama.cpp; 32k context with an 8-bit KV cache (TTFT 320 s, decode at 32k 81–92% of empty context); OpenAI-compatible server. Gate G5 (a week of daily use) open. Summary: [docs/06-report.md](docs/06-report.md)
 
 | Document | Contents |
 |---|---|
