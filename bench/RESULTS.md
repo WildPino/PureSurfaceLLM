@@ -728,3 +728,51 @@ prompt.
 
 At that depth MTP is slower than plain decoding (16.3 vs 17.3 t/s, hot): verification runs attention once per
 verified token, reading the cache each time. Next: one cache read for all the tokens of a verification batch.
+
+### P4.4 — 8-bit KV cache, and gate G4 at 32k (2026-12-02)
+
+**8-bit KV cache (llama.cpp's q8_0), now the default** (`--kv f16` keeps the f16 cache). Rows are int8 with one f16
+scale per 32 values; the query is quantized the same way, so the scores are integer dot products (SDOT on
+sliding-window layers, SMMLA on global layers, where 8 query heads share a KV head). The weighted sum of the values
+runs in f16 over chunks of 64 positions, added into f32 outputs (llama.cpp's flash attention keeps the whole sum in
+f16). The softmax uses a vector exp (Cephes polynomial, relative error ~1e-7).
+
+| One decode step, all 30 layers (`--att-bench`) | f16 cache (P4.3) | 8-bit cache |
+|---|---:|---:|
+| depth 1024: total (sliding-window layers) | 4.33 ms (3.75) | 2.57 ms (2.18) |
+| depth 32768: total (global layers) | 17.27 ms (13.31) | 8.92 ms (6.80) |
+
+SMMLA instead of SDOT on the global layers: 7.98 → 7.52 ms at 32k before the vector exp (`--no-qk-mmla` for A/B).
+
+Checks: gate G2 sequence (722 positions, `--batch-check`) 97.8% top-1 agreement with llama.cpp FA with the 8-bit
+cache, 97.5% with f16 — llama.cpp's own FA vs no-FA is 97.8%. MTP output identical to plain decoding on a 34-token
+and on a 3218-token prompt (200 tokens each).
+
+**Prefill attention on the 8-bit cache.** Tiles (P4.3) now quantize their query rows and run the scores with SMMLA
+on the int8 rows (8 query rows × 4 cache rows per call); the softmax weights go to f16 and the values are summed in
+f16 per block of 64 rows. `--att-check`: largest difference from the one-token path 0.02–0.04 on outputs up to 22,
+f16 rounding of the two paths' sums. Prefill of an 8k prompt: attention 3.07 → 1.28 ms per token, 106/95 → 116/117
+t/s (A/B, two rounds each).
+
+**MTP verification reads the cache once.** A verification batch (2–4 tokens) used to run the attention once per
+token. On the global layers (and on sliding-window layers before the window fills) all its tokens now go through one
+call: each chunk of cache rows is read once for all of them, while each token's arithmetic stays exactly the one-token
+path's (the split-K blocks are multiples of 16 positions, so consecutive tokens share them). Output still identical
+to plain decoding. On the 3218-token prompt MTP went from slower than plain decoding (16.3 vs 17.3 t/s, P4.3) to
+faster (27.0 vs 22.7 t/s, hot).
+
+**Gate G4 at 32k.** A 31,619-token prompt (`--ctx 32768`), then 128 generated tokens; then the same on a 20-token
+prompt, straight after, in the same (hot) thermal state:
+
+| | 32k context | empty context | ratio |
+|---|---:|---:|---:|
+| TTFT (31,619 tokens) | 339 s (93.2 t/s) | — | — |
+| plain decode | 11.63 t/s | 12.60 t/s | **92%** |
+| decode with MTP | 12.69 t/s | 22.66 t/s | 56% |
+
+Before the prefill and verification changes above, the same run gave TTFT 448 s (70.5 t/s; prefill attention 7.62
+ms per token, now 3.50) and plain decode 12.21 vs 14.00 t/s (87%). In real decoding the attention at 32k costs 14.6
+ms per token, more than the 8.9 ms of the isolated benchmark: hot, the bandwidth halves (P3.3).
+
+MTP at depth gains little: verification costs 164 ms per step (112 at empty context), as the sliding-window layers
+still read their cache once per verified token.

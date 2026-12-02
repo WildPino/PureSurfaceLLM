@@ -25,6 +25,9 @@
 // --ab-att: the odd repetitions run the prefill attention one token at a time instead of by tiles of tokens.
 // --text prints only the generated text (statistics go to stderr).
 // --bench measures the kernel throughput per weight type instead.
+// --kv q8 (default) keeps the KV cache in 8 bits (llama.cpp's q8_0: int8 values, one f16 scale per 32); --kv f16
+// keeps it in f16.
+// --no-qk-mmla computes the global layers' 8-bit attention scores with SDOT instead of SMMLA (A/B tests).
 // --att-bench times the one-token attention on a sliding-window and a global layer at several cache depths (use --ctx).
 // --ref uses the reference (dequantize + float) row kernels instead of the NEON ones.
 #include <math.h>
@@ -196,6 +199,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-n")) n_gen = atoi(v), i++;
         else if (!strcmp(a, "-t")) threads = atoi(v), i++;
         else if (!strcmp(a, "--ctx")) ctx = atoi(v), i++;
+        else if (!strcmp(a, "--kv")) model_set_kv_q8(!strcmp(v, "q8")), i++;
         else if (!strcmp(a, "--dump")) dump_path = v, i++;
         else if (!strcmp(a, "--ref")) ref = 1;
         else if (!strcmp(a, "-q")) quiet = 1;
@@ -222,6 +226,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--ids-out")) ids_out = v, i++;
         else if (!strcmp(a, "--no-gemm")) kernel_set_gemm(0);
         else if (!strcmp(a, "--no-tile8")) kernel_set_tile8(0);
+        else if (!strcmp(a, "--no-qk-mmla")) model_set_qk_mmla(0);
         else if (!strcmp(a, "--gemm-check")) bench = 2;
         else if (!strcmp(a, "--gemm-bench")) bench = 3;
         else if (!strcmp(a, "--peak-bench")) bench = 4;

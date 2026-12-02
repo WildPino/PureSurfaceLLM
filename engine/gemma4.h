@@ -27,6 +27,8 @@ typedef struct {
     int swa, n_kv, head_dim, window;     // window: positions seen by a token (max context on global layers)
     int kv_len;                          // cache rows: window + PSL_MAX_BATCH on sliding-window layers, else max context
     uint16_t *k_cache, *v_cache;         // f16 [n_kv][kv_len][head_dim] (each head contiguous), as llama.cpp's KV type
+    int8_t *kq, *vq;                     // or the 8-bit cache (model_set_kv_q8): int8 [n_kv][kv_len][head_dim]
+    uint16_t *kd, *vd;                   // and its f16 scales, one per 32 values [n_kv][kv_len][head_dim / 32]
 } layer;
 
 typedef struct {
@@ -49,6 +51,10 @@ typedef struct {
     int no_softcap;  // skip the final tanh softcap (monotonic: the argmax does not change), when only the argmax is used
 } model;
 
+// KV cache type of the models loaded from now on: f16 (0, llama.cpp's default) or 8-bit (1, llama.cpp's q8_0; the
+// default here)
+void model_set_kv_q8(int on);
+void model_set_qk_mmla(int on);  // 8-bit cache, global layers: scores with SMMLA (1, default) or SDOT (0)
 int model_load(model *m, const char *path, int max_ctx);
 void model_free(model *m);
 // Runs one token at position pos (positions must be fed in order from 0) and returns the logits [n_vocab].
@@ -62,6 +68,9 @@ const float *model_forward_batch(model *m, const int *tokens, int n, int pos0, i
 static inline const float *model_hidden(const model *m, int i) { return m->hout + (size_t)i * m->hp.n_embd; }
 // Attention of nh query heads q [nh][head_dim] against the cached positions lo .. hi of layer L, into out.
 void model_attention(const layer *L, int nh, int lo, int hi, const float *q, float *out);
+// the same for T <= 4 consecutive tokens at positions hi .. hi + T - 1 (q, out: [T][nh][hd]): one cache read for all of
+// them on the 8-bit cache, each token's result exactly the one-token one
+void model_attention_n(const layer *L, int nh, int lo, int hi, int T, const float *q, float *out);
 void model_profile_print(int n_tokens);  // time per phase, accumulated since the last reset
 void model_profile_reset(void);
 void model_profile_faults(int on);  // also count page faults per phase

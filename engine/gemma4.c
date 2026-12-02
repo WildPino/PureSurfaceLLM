@@ -52,6 +52,9 @@ static const float *get_f32(model *m, const char *name) {
     return (const float *)psw_data(&m->f, t);
 }
 
+static int g_kv_q8 = 1;  // 8-bit KV cache by default (--kv f16 for the f16 cache)
+void model_set_kv_q8(int on) { g_kv_q8 = on; }
+
 static float *alloc_f32(size_t n) {
     float *p = (float *)_aligned_malloc(n * sizeof(float), 64);
     if (!p) {
@@ -119,8 +122,15 @@ int model_load(model *m, const char *path, int max_ctx) {
         L->kv_len = L->swa ? (int)hp->swa_window + PSL_MAX_BATCH : max_ctx;
         if (L->kv_len > max_ctx) L->kv_len = max_ctx;
         const size_t kv_n = (size_t)L->kv_len * L->n_kv * L->head_dim;
-        L->k_cache = (uint16_t *)alloc_f32((kv_n + 1) / 2);
-        L->v_cache = (uint16_t *)alloc_f32((kv_n + 1) / 2);
+        if (g_kv_q8) {
+            L->kq = (int8_t *)alloc_f32((kv_n + 3) / 4);
+            L->vq = (int8_t *)alloc_f32((kv_n + 3) / 4);
+            L->kd = (uint16_t *)alloc_f32((kv_n / 32 + 1) / 2);
+            L->vd = (uint16_t *)alloc_f32((kv_n / 32 + 1) / 2);
+        } else {
+            L->k_cache = (uint16_t *)alloc_f32((kv_n + 1) / 2);
+            L->v_cache = (uint16_t *)alloc_f32((kv_n + 1) / 2);
+        }
     }
 
     const size_t E = hp->n_embd, HQ = (size_t)hp->n_head * hp->head_dim_full;
@@ -159,6 +169,10 @@ void model_free(model *m) {
     for (uint32_t il = 0; il < m->hp.n_layer; il++) {
         _aligned_free(m->L[il].k_cache);
         _aligned_free(m->L[il].v_cache);
+        _aligned_free(m->L[il].kq);
+        _aligned_free(m->L[il].vq);
+        _aligned_free(m->L[il].kd);
+        _aligned_free(m->L[il].vd);
     }
     float *bufs[] = {m->x, m->h, m->q, m->k, m->v, m->att, m->a, m->x1, m->mlp_g, m->mlp_u, m->mlp, m->moe_in,
                      m->router_in, m->router_logits, m->eg, m->ed, m->moe, m->logits};
@@ -204,8 +218,18 @@ static void dump(model *m, const char *name, int il, const float *d, int64_t ne0
 // the largest batch, so that writing a batch of tokens never evicts a position an earlier token of the batch needs.
 
 // the K and V rows of all KV heads of one position into cache slot `slot` (layout [n_kv][kv_len][head_dim])
+static void quantize_q8_row(const float *x, int n, int8_t *q, uint16_t *d16, float *d32);
+
 static void kv_write(const layer *L, int slot, const float *k, const float *v) {
     const int hd = L->head_dim;
+    if (L->kq) {
+        for (int h = 0; h < L->n_kv; h++) {
+            const size_t row = (size_t)h * L->kv_len + slot;
+            quantize_q8_row(k + (size_t)h * hd, hd, L->kq + row * hd, L->kd + row * (hd / 32), NULL);
+            quantize_q8_row(v + (size_t)h * hd, hd, L->vq + row * hd, L->vd + row * (hd / 32), NULL);
+        }
+        return;
+    }
     for (int h = 0; h < L->n_kv; h++) {
         const size_t off = ((size_t)h * L->kv_len + slot) * hd;
         f32_to_f16_row(L->k_cache + off, k + (size_t)h * hd, hd);
@@ -213,7 +237,7 @@ static void kv_write(const layer *L, int slot, const float *k, const float *v) {
     }
 }
 
-#define ATT_MAX_TASKS 128
+#define ATT_MAX_TASKS 256
 #define ATT_MAX_GROUP 16
 #define ATT_VCHUNK 64  // positions per chunk of the weighted sum of the values
 
@@ -222,8 +246,11 @@ static float att_m[ATT_MAX_TASKS][ATT_MAX_GROUP], att_l[ATT_MAX_TASKS][ATT_MAX_G
 
 typedef struct {
     const layer *L;
-    const float *q;  // [n_head][hd], already rounded to f16 precision
+    const float *q;  // [n_head][hd], already rounded to f16 precision (f16 cache)
+    const int8_t *q8;  // 8-bit cache: [T][n_head][hd] quantized, and per token and KV head the scales [hd / 32][group]
+    const float *dqT;
     int n_head, lo, n_pos, n_blocks, block;
+    int T;  // tokens (8-bit cache), at positions lo + n_pos - 1 .. + T - 1
 } attn_job;
 
 // Scores of P consecutive cache rows against the G query heads of one KV head: s[g * ld + t] = q_g . k_t.
@@ -270,6 +297,51 @@ static inline __attribute__((always_inline)) void att_values(const uint16_t *v, 
         for (int c = 0; c < C / 4; c++) vst1q_f32(o + (size_t)g * 512 + c0 + 4 * c, acc[g * (C / 4) + c]);
 }
 
+// exp(x) for the softmax (x <= 0): 2^n * p(r) with n = round(x / ln 2), |r| <= ln 2 / 2 and the polynomial of
+// Cephes' expf (relative error ~1e-7); exactly 0 below -87 and for -inf
+static inline float32x4_t vexpq_f32_(float32x4_t x) {
+    const uint32x4_t under = vcltq_f32(x, vdupq_n_f32(-87.0f));
+    x = vmaxq_f32(x, vdupq_n_f32(-87.0f));
+    const float32x4_t n = vrndnq_f32(vmulq_n_f32(x, 1.44269504088896341f));
+    float32x4_t r = vfmsq_f32(x, n, vdupq_n_f32(0.693359375f));
+    r = vfmsq_f32(r, n, vdupq_n_f32(-2.12194440e-4f));
+    float32x4_t y = vdupq_n_f32(1.9875691500e-4f);
+    y = vfmaq_f32(vdupq_n_f32(1.3981999507e-3f), y, r);
+    y = vfmaq_f32(vdupq_n_f32(8.3334519073e-3f), y, r);
+    y = vfmaq_f32(vdupq_n_f32(4.1665795894e-2f), y, r);
+    y = vfmaq_f32(vdupq_n_f32(1.6666665459e-1f), y, r);
+    y = vfmaq_f32(vdupq_n_f32(5.0000001201e-1f), y, r);
+    y = vfmaq_f32(vaddq_f32(r, vdupq_n_f32(1.0f)), y, vmulq_f32(r, r));
+    const int32x4_t e = vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(n), vdupq_n_s32(127)), 23);
+    return vreinterpretq_f32_u32(vbicq_u32(vreinterpretq_u32_f32(vmulq_f32(y, vreinterpretq_f32_s32(e))), under));
+}
+
+// x[0 .. n) = exp(x - max) in place; returns the max, *sum = the sum of the exponentials
+static float softmax_block(float *x, int n, float *sum) {
+    float32x4_t mv = vdupq_n_f32(-INFINITY);
+    int i = 0;
+    for (; i + 4 <= n; i += 4) mv = vmaxq_f32(mv, vld1q_f32(x + i));
+    float mx = vmaxvq_f32(mv);
+    for (; i < n; i++) mx = x[i] > mx ? x[i] : mx;
+    float32x4_t sv = vdupq_n_f32(0);
+    const float32x4_t m4 = vdupq_n_f32(mx);
+    for (i = 0; i + 4 <= n; i += 4) {
+        const float32x4_t e = vexpq_f32_(vsubq_f32(vld1q_f32(x + i), m4));
+        vst1q_f32(x + i, e);
+        sv = vaddq_f32(sv, e);
+    }
+    if (i < n) {
+        float t[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+        memcpy(t, x + i, sizeof(float) * (n - i));
+        const float32x4_t e = vexpq_f32_(vsubq_f32(vld1q_f32(t), m4));
+        vst1q_f32(t, e);
+        memcpy(x + i, t, sizeof(float) * (n - i));
+        sv = vaddq_f32(sv, e);
+    }
+    *sum = vaddvq_f32(sv);
+    return mx;
+}
+
 // one KV head over the cache positions lo + t0 .. lo + t0 + nt - 1, for the `group` query heads q (f16-rounded,
 // [group][hd]): o[g][0 .. hd) = sum of exp(s - m[g]) * v, l[g] = sum of exp(s - m[g]). s: scratch of group * (nt + 4).
 static void attn_block(const layer *L, const float *q, int hk, int group, int lo, int t0, int nt, float *s,
@@ -300,14 +372,7 @@ static void attn_block(const layer *L, const float *q, int hk, int group, int lo
         }
     }
     // partial softmax of the block
-    for (int g = 0; g < group; g++) {
-        float *sg = s + (size_t)g * ld, mx = -INFINITY;
-        for (int t = 0; t < nt; t++) mx = sg[t] > mx ? sg[t] : mx;
-        double sum = 0;
-        for (int t = 0; t < nt; t++) sum += (sg[t] = expf(sg[t] - mx));
-        m[g] = mx;
-        l[g] = (float)sum;
-    }
+    for (int g = 0; g < group; g++) m[g] = softmax_block(s + (size_t)g * ld, nt, &l[g]);
     // weighted sum of the values, by chunks of positions small enough to stay in cache while the column slices of
     // the output pass over them (one pass over a whole long block per slice would read it from memory each time)
     for (int r = 0; r < nr; r++) {
@@ -332,16 +397,425 @@ static void attn_block(const layer *L, const float *q, int hk, int group, int lo
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// 8-bit cache (llama.cpp's q8_0 K and V types): per cache row, int8 values [hd] and one f16 scale per 32 of them,
+// kept apart ([n_kv][kv_len][hd] and [n_kv][kv_len][hd / 32]) so that rows load as whole vectors. The query is
+// quantized the same way (as llama.cpp does for a q8_0 K cache) and the scores are integer dot products (SDOT) per
+// block of 32, scaled by both block scales. The weighted sum of the values converts each value once for all the
+// query heads that share the KV head.
+
+#define QB 32  // values per quantization block
+
+static int g_qk_mmla = 1;  // global layers' scores with SMMLA (0: SDOT, for A/B tests)
+void model_set_qk_mmla(int on) { g_qk_mmla = on; }
+
+// x[n] -> q[n] int8, d[n / QB] (f16 when d16, else f32), as ggml's reference q8_0 quantizer
+static void quantize_q8_row(const float *x, int n, int8_t *q, uint16_t *d16, float *d32) {
+    for (int b = 0; b < n / QB; b++) {
+        const float *xb = x + b * QB;
+        float32x4_t mx = vdupq_n_f32(0);
+        for (int i = 0; i < QB; i += 4) mx = vmaxq_f32(mx, vabsq_f32(vld1q_f32(xb + i)));
+        const float amax = vmaxvq_f32(mx), d = amax / 127.0f, id = d ? 1.0f / d : 0.0f;
+        if (d16) {
+            const __fp16 h = (__fp16)d;
+            memcpy(&d16[b], &h, 2);
+        } else {
+            d32[b] = (float)(__fp16)d;  // the f16 value, as the cache rows have it
+        }
+        for (int i = 0; i < QB; i++) q[b * QB + i] = (int8_t)roundf(xb[i] * id);
+    }
+}
+
+// Scores of 2 cache rows (k0, k1) against 8 query heads (q8 [8][hd], scales dqT [nb][8]): s[g * ld + t + p]
+static inline __attribute__((always_inline)) void att_scores_q8_g8(const int8_t *q8, const float *dqT, int hd,
+                                                                    const int8_t *k0, const int8_t *k1,
+                                                                    const uint16_t *kd0, const uint16_t *kd1, float *s,
+                                                                    int ld, int t) {
+    const int32x4_t z = vdupq_n_s32(0);
+    float32x4_t a0[8], a1[8];
+    for (int g = 0; g < 8; g++) a0[g] = a1[g] = vdupq_n_f32(0);
+    for (int b = 0; b < hd / QB; b++) {
+        const int8x16_t ka0 = vld1q_s8(k0 + b * QB), kb0 = vld1q_s8(k0 + b * QB + 16);
+        const int8x16_t ka1 = vld1q_s8(k1 + b * QB), kb1 = vld1q_s8(k1 + b * QB + 16);
+        const float32x4_t dlo = vld1q_f32(dqT + b * 8), dhi = vld1q_f32(dqT + b * 8 + 4);
+        const float d0 = fp16_to_f32(kd0[b]), d1 = fp16_to_f32(kd1[b]);
+        const float32x4_t s0lo = vmulq_n_f32(dlo, d0), s0hi = vmulq_n_f32(dhi, d0);
+        const float32x4_t s1lo = vmulq_n_f32(dlo, d1), s1hi = vmulq_n_f32(dhi, d1);
+#define Q8G8(g, SV, LN)                                                                                    \
+    {                                                                                                      \
+        const int8x16_t qa = vld1q_s8(q8 + (g) * hd + b * QB), qb = vld1q_s8(q8 + (g) * hd + b * QB + 16); \
+        const int32x4_t i0 = vdotq_s32(vdotq_s32(z, qa, ka0), qb, kb0);                                    \
+        const int32x4_t i1 = vdotq_s32(vdotq_s32(z, qa, ka1), qb, kb1);                                    \
+        a0[g] = vfmaq_laneq_f32(a0[g], vcvtq_f32_s32(i0), s0##SV, LN);                                     \
+        a1[g] = vfmaq_laneq_f32(a1[g], vcvtq_f32_s32(i1), s1##SV, LN);                                     \
+    }
+        Q8G8(0, lo, 0) Q8G8(1, lo, 1) Q8G8(2, lo, 2) Q8G8(3, lo, 3)
+        Q8G8(4, hi, 0) Q8G8(5, hi, 1) Q8G8(6, hi, 2) Q8G8(7, hi, 3)
+#undef Q8G8
+    }
+    for (int g = 0; g < 8; g++) {
+        s[g * ld + t] = vaddvq_f32(a0[g]);
+        s[g * ld + t + 1] = vaddvq_f32(a1[g]);
+    }
+}
+
+// Scores of 4 cache rows against 8 query heads with SMMLA (2 heads x 8 bytes times 2 rows x 8 bytes, 32 multiply-adds
+// per instruction): qp holds the head pairs interleaved in 8-byte runs, [hd / 8][4 pairs][16], and dqp their scales
+// as [hd / QB][4 pairs][dq_a, dq_a, dq_b, dq_b]; s[g * ld + t + p]
+static inline __attribute__((always_inline)) void att_scores_q8_g8m(const int8_t *qp, const float *dqp, int hd,
+                                                                     const int8_t *const *k, const uint16_t *const *kd,
+                                                                     float *s, int ld, int t) {
+    float32x4_t f[2][4];
+    for (int i = 0; i < 4; i++) f[0][i] = f[1][i] = vdupq_n_f32(0);
+    const int32x4_t z = vdupq_n_s32(0);
+    for (int b = 0; b < hd / QB; b++) {
+        int32x4_t acc[2][4] = {{z, z, z, z}, {z, z, z, z}};
+        for (int ks = 0; ks < QB / 8; ks++) {
+            const int o = b * QB + ks * 8;
+            const int8x16_t B0 = vcombine_s8(vld1_s8(k[0] + o), vld1_s8(k[1] + o));
+            const int8x16_t B1 = vcombine_s8(vld1_s8(k[2] + o), vld1_s8(k[3] + o));
+            const int8_t *a = qp + (size_t)(o / 8) * 64;
+            for (int hp = 0; hp < 4; hp++) {
+                const int8x16_t A = vld1q_s8(a + 16 * hp);
+                acc[0][hp] = vmmlaq_s32(acc[0][hp], A, B0);
+                acc[1][hp] = vmmlaq_s32(acc[1][hp], A, B1);
+            }
+        }
+        const float d0 = fp16_to_f32(kd[0][b]), d1 = fp16_to_f32(kd[1][b]);
+        const float d2 = fp16_to_f32(kd[2][b]), d3 = fp16_to_f32(kd[3][b]);
+        const float32x4_t p0 = {d0, d1, d0, d1}, p1 = {d2, d3, d2, d3};
+        for (int hp = 0; hp < 4; hp++) {
+            const float32x4_t dq = vld1q_f32(dqp + (b * 4 + hp) * 4);
+            f[0][hp] = vfmaq_f32(f[0][hp], vcvtq_f32_s32(acc[0][hp]), vmulq_f32(dq, p0));
+            f[1][hp] = vfmaq_f32(f[1][hp], vcvtq_f32_s32(acc[1][hp]), vmulq_f32(dq, p1));
+        }
+    }
+    for (int pi = 0; pi < 2; pi++)
+        for (int hp = 0; hp < 4; hp++) {
+            float v[4];
+            vst1q_f32(v, f[pi][hp]);
+            s[(2 * hp) * ld + t + 2 * pi] = v[0];
+            s[(2 * hp) * ld + t + 2 * pi + 1] = v[1];
+            s[(2 * hp + 1) * ld + t + 2 * pi] = v[2];
+            s[(2 * hp + 1) * ld + t + 2 * pi + 1] = v[3];
+        }
+}
+
+// Scores of 4 cache rows against 2 query heads (q8 [2][hd], scales dqT [nb][2]): s[g * ld + t + p]
+static inline __attribute__((always_inline)) void att_scores_q8_g2(const int8_t *q8, const float *dqT, int hd,
+                                                                    const int8_t *const *k, const uint16_t *const *kd,
+                                                                    float *s, int ld, int t) {
+    const int32x4_t z = vdupq_n_s32(0);
+    float32x4_t a[4][2];
+    for (int p = 0; p < 4; p++) a[p][0] = a[p][1] = vdupq_n_f32(0);
+    for (int b = 0; b < hd / QB; b++) {
+        const float dk_[4] = {fp16_to_f32(kd[0][b]), fp16_to_f32(kd[1][b]), fp16_to_f32(kd[2][b]),
+                              fp16_to_f32(kd[3][b])};
+        const float32x4_t dk = vld1q_f32(dk_);
+        const float32x4_t sc0 = vmulq_n_f32(dk, dqT[b * 2]), sc1 = vmulq_n_f32(dk, dqT[b * 2 + 1]);
+        const int8x16_t q0a = vld1q_s8(q8 + b * QB), q0b = vld1q_s8(q8 + b * QB + 16);
+        const int8x16_t q1a = vld1q_s8(q8 + hd + b * QB), q1b = vld1q_s8(q8 + hd + b * QB + 16);
+#define Q8G2(p)                                                                                     \
+    {                                                                                               \
+        const int8x16_t ka = vld1q_s8(k[p] + b * QB), kb = vld1q_s8(k[p] + b * QB + 16);            \
+        a[p][0] = vfmaq_laneq_f32(a[p][0], vcvtq_f32_s32(vdotq_s32(vdotq_s32(z, q0a, ka), q0b, kb)), sc0, p); \
+        a[p][1] = vfmaq_laneq_f32(a[p][1], vcvtq_f32_s32(vdotq_s32(vdotq_s32(z, q1a, ka), q1b, kb)), sc1, p); \
+    }
+        Q8G2(0) Q8G2(1) Q8G2(2) Q8G2(3)
+#undef Q8G2
+    }
+    for (int p = 0; p < 4; p++) {
+        s[t + p] = vaddvq_f32(a[p][0]);
+        s[ld + t + p] = vaddvq_f32(a[p][1]);
+    }
+}
+
+// o[g][0 .. hd) (+)= sum over t < np of w[g * ld + t] * v_t, 8 heads, values of rows v (int8, stride hd) with scales vd.
+// The products and the sum over the chunk's np <= ATT_VCHUNK positions are in f16 (8 lanes per instruction: values
+// are int8, exact in f16, and the weights times the block scale are rounded once); each chunk's sum is then added to
+// the f32 outputs. llama.cpp's flash attention keeps the whole sum in f16.
+static void att_values_q8_g8(const int8_t *v, const uint16_t *vd, int hd, int np, const float *w, int ld,
+                             float (*o)[512], int accum) {
+    const int nb = hd / QB;
+    // per position and block, the 8 heads' weights times the block scale, in f16
+    static _Thread_local float16x8_t cf[ATT_VCHUNK][16];
+    for (int t = 0; t < np; t++) {
+        float wt_[8];
+        for (int g = 0; g < 8; g++) wt_[g] = w[g * ld + t];
+        const float32x4_t wlo = vld1q_f32(wt_), whi = vld1q_f32(wt_ + 4);
+        for (int b = 0; b < nb; b++) {
+            const float d = fp16_to_f32(vd[(size_t)t * nb + b]);
+            cf[t][b] = vcombine_f16(vcvt_f16_f32(vmulq_n_f32(wlo, d)), vcvt_f16_f32(vmulq_n_f32(whi, d)));
+        }
+    }
+    for (int c0 = 0; c0 < hd; c0 += 16) {
+        const int b = c0 / QB;
+        float16x8_t a[8][2];
+        for (int g = 0; g < 8; g++) a[g][0] = a[g][1] = vdupq_n_f16(0);
+        for (int t = 0; t < np; t++) {
+            const int8x16_t v8 = vld1q_s8(v + (size_t)t * hd + c0);
+            const float16x8_t v0 = vcvtq_f16_s16(vmovl_s8(vget_low_s8(v8))), v1 = vcvtq_f16_s16(vmovl_high_s8(v8));
+            const float16x8_t c = cf[t][b];
+#define Q8V16(g)                                       \
+    a[g][0] = vfmaq_laneq_f16(a[g][0], v0, c, g); \
+    a[g][1] = vfmaq_laneq_f16(a[g][1], v1, c, g);
+            Q8V16(0) Q8V16(1) Q8V16(2) Q8V16(3) Q8V16(4) Q8V16(5) Q8V16(6) Q8V16(7)
+#undef Q8V16
+        }
+        for (int g = 0; g < 8; g++)
+            for (int h = 0; h < 2; h++) {
+                float32x4_t lo = vcvt_f32_f16(vget_low_f16(a[g][h])), hi = vcvt_high_f32_f16(a[g][h]);
+                if (accum) {
+                    lo = vaddq_f32(lo, vld1q_f32(o[g] + c0 + 8 * h));
+                    hi = vaddq_f32(hi, vld1q_f32(o[g] + c0 + 8 * h + 4));
+                }
+                vst1q_f32(o[g] + c0 + 8 * h, lo);
+                vst1q_f32(o[g] + c0 + 8 * h + 4, hi);
+            }
+    }
+}
+
+// the same for 2 heads, by blocks of 32 columns
+static void att_values_q8_g2(const int8_t *v, const uint16_t *vd, int hd, int np, const float *w, int ld,
+                             float (*o)[512], int accum) {
+    const int nb = hd / QB;
+    for (int b = 0; b < nb; b++) {
+        const int c0 = b * QB;
+        float16x8_t a0[4], a1[4];
+        for (int c = 0; c < 4; c++) a0[c] = a1[c] = vdupq_n_f16(0);
+        for (int t = 0; t < np; t++) {
+            const float d = fp16_to_f32(vd[(size_t)t * nb + b]);
+            const float16x4_t wv = vcvt_f16_f32(vmulq_n_f32((float32x4_t){w[t], w[ld + t], 0, 0}, d));
+            const int8_t *vt = v + (size_t)t * hd + c0;
+            const int8x16_t x0 = vld1q_s8(vt), x1 = vld1q_s8(vt + 16);
+            const float16x8_t f0 = vcvtq_f16_s16(vmovl_s8(vget_low_s8(x0))), f1 = vcvtq_f16_s16(vmovl_high_s8(x0));
+            const float16x8_t f2 = vcvtq_f16_s16(vmovl_s8(vget_low_s8(x1))), f3 = vcvtq_f16_s16(vmovl_high_s8(x1));
+            a0[0] = vfmaq_lane_f16(a0[0], f0, wv, 0);
+            a0[1] = vfmaq_lane_f16(a0[1], f1, wv, 0);
+            a0[2] = vfmaq_lane_f16(a0[2], f2, wv, 0);
+            a0[3] = vfmaq_lane_f16(a0[3], f3, wv, 0);
+            a1[0] = vfmaq_lane_f16(a1[0], f0, wv, 1);
+            a1[1] = vfmaq_lane_f16(a1[1], f1, wv, 1);
+            a1[2] = vfmaq_lane_f16(a1[2], f2, wv, 1);
+            a1[3] = vfmaq_lane_f16(a1[3], f3, wv, 1);
+        }
+        for (int c = 0; c < 4; c++)
+            for (int g = 0; g < 2; g++) {
+                const float16x8_t x = g ? a1[c] : a0[c];
+                float32x4_t lo = vcvt_f32_f16(vget_low_f16(x)), hi = vcvt_high_f32_f16(x);
+                float *dst = o[g] + c0 + 8 * c;
+                if (accum) lo = vaddq_f32(lo, vld1q_f32(dst)), hi = vaddq_f32(hi, vld1q_f32(dst + 4));
+                vst1q_f32(dst, lo);
+                vst1q_f32(dst + 4, hi);
+            }
+    }
+}
+
+// scores of the 8-bit cache rows k (scales kd) t in [ta, tb) of a run of n rows against the query heads of one token
+// (q8 [group][hd], dqT [hd / QB][group]; qp, dqp: the same packed for SMMLA): s[g * ld + t]. ta is a multiple of 4;
+// rows past the run's end are padded with copies of its last row (their scores land in the padding or in the next
+// run's first columns, which that run then overwrites).
+static void att_scores_q8_range(const int8_t *k, const uint16_t *kd, int n, int ta, int tb, const int8_t *q8,
+                                const float *dqT, const int8_t *qp, const float *dqp, int hd, int group, float *sr,
+                                int ld) {
+    const int nb = hd / QB;
+    if (group == 8 && g_qk_mmla) {
+        for (int t = ta; t < tb; t += 4) {  // 4 rows at a time
+            const int8_t *kk[4];
+            const uint16_t *dd[4];
+            for (int p = 0; p < 4; p++) {
+                const int tp = t + p < n ? t + p : n - 1;
+                kk[p] = k + (size_t)tp * hd, dd[p] = kd + (size_t)tp * nb;
+            }
+            att_scores_q8_g8m(qp, dqp, hd, kk, dd, sr, ld, t);
+        }
+    } else if (group == 8) {
+        for (int t = ta; t < tb; t += 2) {  // pairs of rows, an odd last row paired with itself
+            const int t1 = t + 1 < n ? t + 1 : t;
+            att_scores_q8_g8(q8, dqT, hd, k + (size_t)t * hd, k + (size_t)t1 * hd, kd + (size_t)t * nb,
+                             kd + (size_t)t1 * nb, sr, ld, t);
+        }
+    } else if (group == 2) {
+        for (int t = ta; t < tb; t += 4) {
+            const int8_t *kk[4];
+            const uint16_t *dd[4];
+            for (int p = 0; p < 4; p++) {
+                const int tp = t + p < n ? t + p : n - 1;
+                kk[p] = k + (size_t)tp * hd, dd[p] = kd + (size_t)tp * nb;
+            }
+            att_scores_q8_g2(q8, dqT, hd, kk, dd, sr, ld, t);
+        }
+    } else {
+        for (int t = ta; t < tb; t++)
+            for (int g = 0; g < group; g++) {
+                float acc = 0;
+                for (int b = 0; b < nb; b++) {
+                    int32_t isum = 0;
+                    for (int i = 0; i < QB; i++) isum += q8[g * hd + b * QB + i] * k[(size_t)t * hd + b * QB + i];
+                    acc += (float)isum * dqT[b * group + g] * fp16_to_f32(kd[(size_t)t * nb + b]);
+                }
+                sr[g * ld + t] = acc;
+            }
+    }
+}
+
+// o[g] (+)= the weighted sum of the 8-bit value rows v (scales vd) t < np, weights s[g * ld + t]
+static void att_values_q8(const int8_t *v, const uint16_t *vd, int hd, int group, int np, const float *sr, int ld,
+                          float (*o)[512], int acc) {
+    const int nb = hd / QB;
+    if (group == 8) att_values_q8_g8(v, vd, hd, np, sr, ld, o, acc);
+    else if (group == 2) att_values_q8_g2(v, vd, hd, np, sr, ld, o, acc);
+    else {
+        if (!acc)
+            for (int g = 0; g < group; g++) memset(o[g], 0, sizeof(float) * hd);
+        for (int t = 0; t < np; t++)
+            for (int g = 0; g < group; g++)
+                for (int c = 0; c < hd; c++)
+                    o[g][c] += sr[g * ld + t] * fp16_to_f32(vd[(size_t)t * nb + c / QB]) * (float)v[(size_t)t * hd + c];
+    }
+}
+
+// one token's share of a block of the 8-bit cache: its quantized query heads q8 [group][hd] and dqT [hd / QB][group],
+// how many positions it sees from the block's start, its score scratch (group * (nt + 4)) and its partial results
+typedef struct {
+    const int8_t *q8;
+    const float *dqT;
+    int nt;
+    float *s;
+    float (*o)[512];
+    float *m, *l;
+} att_tok;
+
+#define ATT_MAX_T 4     // tokens per attn_block_q8 call (MTP verification batches)
+#define ATT_SCHUNK 256  // positions per chunk of the scores (read once for all the tokens)
+
+// attn_block on the 8-bit cache, for T tokens that see the positions from the same start lo + t0 (consecutive tokens
+// of an MTP verification batch; one token in decode): each chunk of cache rows is read once for all of them, and
+// each token's arithmetic is exactly the one-token one, so verification reproduces plain decoding bit for bit
+static void attn_block_q8(const layer *L, int T, const att_tok *tk, int hk, int group, int lo, int t0) {
+    const int hd = L->head_dim, R = L->kv_len, nb = hd / QB;
+    const int8_t *kh = L->kq + (size_t)hk * R * hd, *vh = L->vq + (size_t)hk * R * hd;
+    const uint16_t *kdh = L->kd + (size_t)hk * R * nb, *vdh = L->vd + (size_t)hk * R * nb;
+    int8_t qp[ATT_MAX_T][512 / 8 * 64];
+    float dqp[ATT_MAX_T][512 / QB * 16];
+    if (group == 8 && g_qk_mmla)  // head pairs interleaved in 8-byte runs, and their scales, for SMMLA
+        for (int u = 0; u < T; u++) {
+            for (int ks = 0; ks < hd / 8; ks++)
+                for (int hp = 0; hp < 4; hp++) {
+                    memcpy(qp[u] + ks * 64 + hp * 16, tk[u].q8 + (size_t)(2 * hp) * hd + ks * 8, 8);
+                    memcpy(qp[u] + ks * 64 + hp * 16 + 8, tk[u].q8 + (size_t)(2 * hp + 1) * hd + ks * 8, 8);
+                }
+            for (int b = 0; b < nb; b++)
+                for (int hp = 0; hp < 4; hp++) {
+                    float *d = dqp[u] + (b * 4 + hp) * 4;
+                    d[0] = d[1] = tk[u].dqT[b * 8 + 2 * hp];
+                    d[2] = d[3] = tk[u].dqT[b * 8 + 2 * hp + 1];
+                }
+        }
+    // the block's slots, in at most two contiguous runs when it wraps around the ring (the same start for every token,
+    // lengths that differ at the end)
+    const int slot0 = (lo + t0) % R;
+    int len[ATT_MAX_T][2], maxlen[2] = {0, 0};
+    for (int u = 0; u < T; u++) {
+        len[u][0] = tk[u].nt < R - slot0 ? tk[u].nt : R - slot0;
+        len[u][1] = tk[u].nt - len[u][0];
+        for (int r = 0; r < 2; r++) maxlen[r] = len[u][r] > maxlen[r] ? len[u][r] : maxlen[r];
+    }
+    for (int r = 0; r < 2; r++) {
+        const int slot = r ? 0 : slot0;
+        const int8_t *k = kh + (size_t)slot * hd;
+        const uint16_t *kd = kdh + (size_t)slot * nb;
+        for (int c = 0; c < maxlen[r]; c += ATT_SCHUNK)
+            for (int u = 0; u < T; u++) {
+                const int n = len[u][r], ce = c + ATT_SCHUNK < n ? c + ATT_SCHUNK : n;
+                if (c < n)
+                    att_scores_q8_range(k, kd, n, c, ce, tk[u].q8, tk[u].dqT, qp[u], dqp[u], hd, group,
+                                        tk[u].s + (r ? len[u][0] : 0), tk[u].nt + 4);
+            }
+    }
+    for (int u = 0; u < T; u++)
+        for (int g = 0; g < group; g++)
+            tk[u].m[g] = softmax_block(tk[u].s + (size_t)g * (tk[u].nt + 4), tk[u].nt, &tk[u].l[g]);
+    for (int r = 0; r < 2; r++) {
+        const int slot = r ? 0 : slot0;
+        for (int p0 = 0; p0 < maxlen[r]; p0 += ATT_VCHUNK) {
+            const int8_t *vc = vh + (size_t)(slot + p0) * hd;
+            const uint16_t *vdc = vdh + (size_t)(slot + p0) * nb;
+            for (int u = 0; u < T; u++) {
+                const int n = len[u][r];
+                if (p0 >= n) continue;
+                const int np = n - p0 < ATT_VCHUNK ? n - p0 : ATT_VCHUNK;
+                att_values_q8(vc, vdc, hd, group, np, tk[u].s + (r ? len[u][0] : 0) + p0, tk[u].nt + 4, tk[u].o,
+                              r > 0 || p0 > 0);
+            }
+        }
+    }
+}
+
+// the query heads of one KV head quantized for attn_block_q8: q [group][hd] -> q8 [group][hd], dqT [hd / QB][group]
+static void quantize_query(const float *q, int group, int hd, int8_t *q8, float *dqT) {
+    float d[512 / QB];
+    for (int g = 0; g < group; g++) {
+        quantize_q8_row(q + (size_t)g * hd, hd, q8 + (size_t)g * hd, NULL, d);
+        for (int b = 0; b < hd / QB; b++) dqT[b * group + g] = d[b];
+    }
+}
+
+// cache rows [n] of one KV head dequantized to f16 (the tiled prefill attention reads f16 rows)
+static void dequant_rows_f16(const int8_t *q, const uint16_t *d, int hd, uint16_t *out) {
+    for (int b = 0; b < hd / QB; b++) {
+        const float s = fp16_to_f32(d[b]);
+        for (int h = 0; h < 2; h++) {
+            const int8x16_t v8 = vld1q_s8(q + b * QB + 16 * h);
+            const int16x8_t lo = vmovl_s8(vget_low_s8(v8)), hi = vmovl_high_s8(v8);
+            const float32x4_t f0 = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo))), s);
+            const float32x4_t f1 = vmulq_n_f32(vcvtq_f32_s32(vmovl_high_s16(lo)), s);
+            const float32x4_t f2 = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi))), s);
+            const float32x4_t f3 = vmulq_n_f32(vcvtq_f32_s32(vmovl_high_s16(hi)), s);
+            uint16_t *o = out + b * QB + 16 * h;
+            vst1q_u16(o, vreinterpretq_u16_f16(vcombine_f16(vcvt_f16_f32(f0), vcvt_f16_f32(f1))));
+            vst1q_u16(o + 8, vreinterpretq_u16_f16(vcombine_f16(vcvt_f16_f32(f2), vcvt_f16_f32(f3))));
+        }
+    }
+}
+
+static _Thread_local float *att_ws;
+static _Thread_local size_t att_ws_cap;
+
 static void attn_worker(void *arg, int ith, int nth) {
     const attn_job *j = arg;
     const layer *L = j->L;
-    const int hd = L->head_dim, n_kv = L->n_kv, group = j->n_head / n_kv;
-    float *s = (float *)_alloca(sizeof(float) * group * (j->block + 4));
-    for (int task = ith; task < n_kv * j->n_blocks; task += nth) {
-        const int hk = task / j->n_blocks, b = task % j->n_blocks;
-        const int t0 = b * j->block, t1 = t0 + j->block < j->n_pos ? t0 + j->block : j->n_pos;
-        attn_block(L, j->q + (size_t)hk * group * hd, hk, group, j->lo, t0, t1 - t0, s, att_o[task], att_m[task],
-                   att_l[task]);
+    const int hd = L->head_dim, n_kv = L->n_kv, group = j->n_head / n_kv, n_tasks = n_kv * j->n_blocks;
+    const size_t ss = (size_t)group * (j->block + 4);  // score scratch per token
+    if (att_ws_cap < ss * j->T) {
+        free(att_ws);
+        att_ws_cap = ss * j->T;
+        att_ws = (float *)malloc(sizeof(float) * att_ws_cap);
+        if (!att_ws) abort();
+    }
+    for (int task = ith; task < n_tasks; task += nth) {
+        const int hk = task / j->n_blocks, b = task % j->n_blocks, t0 = b * j->block;
+        if (L->kq) {
+            att_tok tk[ATT_MAX_T];
+            int T = 0;
+            for (int u = 0; u < j->T; u++) {
+                const int n_pos = j->n_pos + u, t1 = t0 + j->block < n_pos ? t0 + j->block : n_pos;
+                if (t1 <= t0) continue;  // this token's positions end before the block
+                const int slot = u * n_tasks + task;
+                tk[T++] = (att_tok){j->q8 + ((size_t)u * j->n_head + (size_t)hk * group) * hd,
+                                    j->dqT + ((size_t)u * n_kv + hk) * (hd / QB) * group,
+                                    t1 - t0,
+                                    att_ws + ss * u,
+                                    att_o[slot],
+                                    att_m[slot],
+                                    att_l[slot]};
+            }
+            attn_block_q8(L, T, tk, hk, group, j->lo, t0);
+        } else {
+            const int t1 = t0 + j->block < j->n_pos ? t0 + j->block : j->n_pos;
+            attn_block(L, j->q + (size_t)hk * group * hd, hk, group, j->lo, t0, t1 - t0, att_ws, att_o[task],
+                       att_m[task], att_l[task]);
+        }
     }
 }
 
@@ -378,8 +852,16 @@ static void attn_batch_worker(void *arg, int ith, int nth) {
             att_s = (float *)malloc(sizeof(float) * att_s_cap);
         }
         const float *q = j->q + ((size_t)t * j->nh + (size_t)hk * group) * hd;
-        for (int i = 0; i < group * hd; i++) q16[i] = (float)(__fp16)q[i];
-        attn_block(L, q16, hk, group, lo, 0, n_pos, att_s, o, m, l);
+        if (L->kq) {
+            int8_t q8[ATT_MAX_GROUP * 512];
+            float dqT[ATT_MAX_GROUP * 512 / QB];
+            quantize_query(q, group, hd, q8, dqT);
+            const att_tok tk = {q8, dqT, n_pos, att_s, o, m, l};
+            attn_block_q8(L, 1, &tk, hk, group, lo, 0);
+        } else {
+            for (int i = 0; i < group * hd; i++) q16[i] = (float)(__fp16)q[i];
+            attn_block(L, q16, hk, group, lo, 0, n_pos, att_s, o, m, l);
+        }
         for (int g = 0; g < group; g++) {
             float *dst = j->out + ((size_t)t * j->nh + (size_t)hk * group + g) * hd;
             const float inv = 1.0f / l[g];
@@ -409,6 +891,15 @@ typedef struct {
     float s[ATT_TILE_ROWS][ATT_KBLK];
     float m[ATT_TILE_ROWS], l[ATT_TILE_ROWS];
     int lo[ATT_TILE_ROWS], hi[ATT_TILE_ROWS];  // positions each row sees
+    uint16_t vbuf[ATT_KBLK][512];  // 8-bit cache: the current block's V rows in f16
+    // 8-bit cache: query rows and the block's K rows quantized, in pairs interleaved by 8-byte runs for SMMLA, with
+    // their scales as SMMLA's 2x2 results lay out (row pair: {d0, d0, d1, d1}, key pair: {d0, d1, d0, d1}); the
+    // softmax weights in f16, transposed
+    int8_t qpk[ATT_TILE_ROWS / 2][512 / 8][16];
+    float dqv[ATT_TILE_ROWS / 2][512 / 32][4];
+    int8_t kpk[ATT_KBLK / 2][512 / 8][16];
+    float dkv[ATT_KBLK / 2][512 / 32][4];
+    float16_t pT[ATT_KBLK][ATT_TILE_ROWS];
 } attn_tile_buf;
 
 static _Thread_local attn_tile_buf *att_tb;
@@ -453,6 +944,135 @@ static inline void tile_values_4x16(float (*o)[512], const uint16_t *const *v, i
         for (int c = 0; c < 4; c++) vst1q_f32(o[a] + c0 + 4 * c, acc[a][c]);
 }
 
+// 8-bit cache: scores of 8 query rows (row pairs rp0 .. rp0 + 3) against 4 cache rows (key pairs kp0, kp0 + 1) with
+// SMMLA, 32 multiply-adds per instruction; integer sums per block of 32, then times both scales
+static inline __attribute__((always_inline)) void tile_scores_q8_8x4(const attn_tile_buf *B, int nb, int rp0, int kp0,
+                                                                      float (*s)[ATT_KBLK]) {
+    float32x4_t f[4][2];
+    for (int a = 0; a < 4; a++) f[a][0] = f[a][1] = vdupq_n_f32(0);
+    const int32x4_t z = vdupq_n_s32(0);
+    for (int b = 0; b < nb; b++) {
+        int32x4_t acc[4][2] = {{z, z}, {z, z}, {z, z}, {z, z}};
+        for (int ks = 4 * b; ks < 4 * b + 4; ks++) {
+            const int8x16_t B0 = vld1q_s8(B->kpk[kp0][ks]), B1 = vld1q_s8(B->kpk[kp0 + 1][ks]);
+            for (int a = 0; a < 4; a++) {
+                const int8x16_t A = vld1q_s8(B->qpk[rp0 + a][ks]);
+                acc[a][0] = vmmlaq_s32(acc[a][0], A, B0);
+                acc[a][1] = vmmlaq_s32(acc[a][1], A, B1);
+            }
+        }
+        const float32x4_t k0 = vld1q_f32(B->dkv[kp0][b]), k1 = vld1q_f32(B->dkv[kp0 + 1][b]);
+        for (int a = 0; a < 4; a++) {
+            const float32x4_t d = vld1q_f32(B->dqv[rp0 + a][b]);
+            f[a][0] = vfmaq_f32(f[a][0], vcvtq_f32_s32(acc[a][0]), vmulq_f32(d, k0));
+            f[a][1] = vfmaq_f32(f[a][1], vcvtq_f32_s32(acc[a][1]), vmulq_f32(d, k1));
+        }
+    }
+    for (int a = 0; a < 4; a++)
+        for (int c = 0; c < 2; c++) {
+            const int r = 2 * (rp0 + a), jj = 2 * (kp0 + c);
+            vst1_f32(s[r] + jj, vget_low_f32(f[a][c]));
+            vst1_f32(s[r + 1] + jj, vget_high_f32(f[a][c]));
+        }
+}
+
+// o[r0 + g][c0 .. c0 + 16) += sum over j < nk of pT[j][r0 + g] * v_j[c0 .. c0 + 16), 8 rows; the products and the
+// block's sum in f16 (as the one-token 8-bit path), then added to the f32 outputs
+static inline __attribute__((always_inline)) void tile_values_f16_8x16(attn_tile_buf *B, int nk, int r0, int c0) {
+    float16x8_t a[8][2];
+    for (int g = 0; g < 8; g++) a[g][0] = a[g][1] = vdupq_n_f16(0);
+    for (int jj = 0; jj < nk; jj++) {
+        const float16x8_t p = vld1q_f16(B->pT[jj] + r0);
+        const float16x8_t v0 = vreinterpretq_f16_u16(vld1q_u16(B->vbuf[jj] + c0));
+        const float16x8_t v1 = vreinterpretq_f16_u16(vld1q_u16(B->vbuf[jj] + c0 + 8));
+#define TV16(g)                                   \
+    a[g][0] = vfmaq_laneq_f16(a[g][0], v0, p, g); \
+    a[g][1] = vfmaq_laneq_f16(a[g][1], v1, p, g);
+        TV16(0) TV16(1) TV16(2) TV16(3) TV16(4) TV16(5) TV16(6) TV16(7)
+#undef TV16
+    }
+    for (int g = 0; g < 8; g++)
+        for (int h = 0; h < 2; h++) {
+            float *dst = B->o[r0 + g] + c0 + 8 * h;
+            vst1q_f32(dst, vaddq_f32(vld1q_f32(dst), vcvt_f32_f16(vget_low_f16(a[g][h]))));
+            vst1q_f32(dst + 4, vaddq_f32(vld1q_f32(dst + 4), vcvt_high_f32_f16(a[g][h])));
+        }
+}
+
+// one tile task on the 8-bit cache: the query rows quantized like the K rows (as the one-token path does), scores with
+// SMMLA on the int8 rows, values from the block's rows dequantized to f16
+static void attn_tile_task_q8(const attn_tile_job *j, attn_tile_buf *B, int tile, int hk) {
+    const layer *L = j->L;
+    const int hd = L->head_dim, nb = hd / QB, group = j->nh / L->n_kv, R_ring = L->kv_len;
+    const int t0 = tile * j->tile_tokens;
+    const int nt = j->n - t0 < j->tile_tokens ? j->n - t0 : j->tile_tokens;
+    const int R = nt * group, Rp = (R + 7) & ~7;  // rows, padded to 8 with copies of the last one
+    int kmin = INT32_MAX, kmax = 0;
+    for (int r = 0; r < Rp; r++) {
+        const int rr = r < R ? r : R - 1, t = t0 + rr / group, g = rr % group, pos = j->pos0 + t;
+        int8_t q8[512];
+        float d[512 / QB];
+        quantize_q8_row(j->q + ((size_t)t * j->nh + (size_t)hk * group + g) * hd, hd, q8, NULL, d);
+        for (int ks = 0; ks < hd / 8; ks++) memcpy(B->qpk[r >> 1][ks] + 8 * (r & 1), q8 + 8 * ks, 8);
+        for (int b = 0; b < nb; b++) B->dqv[r >> 1][b][2 * (r & 1)] = B->dqv[r >> 1][b][2 * (r & 1) + 1] = d[b];
+        B->lo[r] = L->swa && pos - L->window + 1 > 0 ? pos - L->window + 1 : 0;
+        B->hi[r] = pos;
+        B->m[r] = -INFINITY, B->l[r] = 0;
+        memset(B->o[r], 0, sizeof(float) * hd);
+        kmin = B->lo[r] < kmin ? B->lo[r] : kmin;
+        kmax = pos > kmax ? pos : kmax;
+    }
+    for (int kb = kmin; kb <= kmax; kb += ATT_KBLK) {
+        const int nk = kmax - kb + 1 < ATT_KBLK ? kmax - kb + 1 : ATT_KBLK, nkp = (nk + 3) & ~3;
+        for (int jj = 0; jj < nkp; jj++) {  // padded with copies of the last row
+            const size_t row = (size_t)hk * R_ring + (size_t)((kb + (jj < nk ? jj : nk - 1)) % R_ring);
+            const int8_t *kr = L->kq + row * hd;
+            const uint16_t *kd = L->kd + row * nb;
+            for (int ks = 0; ks < hd / 8; ks++) memcpy(B->kpk[jj >> 1][ks] + 8 * (jj & 1), kr + 8 * ks, 8);
+            for (int b = 0; b < nb; b++)
+                B->dkv[jj >> 1][b][jj & 1] = B->dkv[jj >> 1][b][2 + (jj & 1)] = fp16_to_f32(kd[b]);
+            if (jj < nk) dequant_rows_f16(L->vq + row * hd, L->vd + row * nb, hd, B->vbuf[jj]);
+        }
+        for (int r0 = 0; r0 < Rp; r0 += 8)
+            for (int j0 = 0; j0 < nkp; j0 += 4) tile_scores_q8_8x4(B, nb, r0 >> 1, j0 >> 1, B->s);
+        // online softmax: masked and padding positions get weight 0, the running outputs are rescaled to the new max
+        for (int r = 0; r < Rp; r++) {
+            float *sr = B->s[r];
+            const int a = B->lo[r] - kb, b = B->hi[r] - kb;  // visible: a <= jj <= b
+            float mx = -INFINITY;
+            for (int jj = 0; jj < nkp; jj++) {
+                if (jj < a || jj > b || jj >= nk) sr[jj] = -INFINITY;
+                mx = sr[jj] > mx ? sr[jj] : mx;
+            }
+            if (mx == -INFINITY) {
+                for (int jj = 0; jj < nk; jj++) B->pT[jj][r] = 0;
+                continue;
+            }
+            const float mnew = mx > B->m[r] ? mx : B->m[r];
+            const float sc = expf(B->m[r] - mnew);
+            float32x4_t sv = vdupq_n_f32(0);
+            for (int jj = 0; jj < nkp; jj += 4) {
+                const float32x4_t e = vexpq_f32_(vsubq_f32(vld1q_f32(sr + jj), vdupq_n_f32(mnew)));
+                sv = vaddq_f32(sv, e);
+                const float16x4_t h = vcvt_f16_f32(e);
+                B->pT[jj][r] = vget_lane_f16(h, 0), B->pT[jj + 1][r] = vget_lane_f16(h, 1);
+                B->pT[jj + 2][r] = vget_lane_f16(h, 2), B->pT[jj + 3][r] = vget_lane_f16(h, 3);
+            }
+            if (sc != 1.0f) vec_scale(B->o[r], sc, hd);
+            B->l[r] = B->l[r] * sc + vaddvq_f32(sv);
+            B->m[r] = mnew;
+        }
+        for (int r0 = 0; r0 < Rp; r0 += 8)
+            for (int c0 = 0; c0 < hd; c0 += 16) tile_values_f16_8x16(B, nk, r0, c0);
+    }
+    for (int r = 0; r < R; r++) {
+        const int t = t0 + r / group, g = r % group;
+        float *dst = j->out + ((size_t)t * j->nh + (size_t)hk * group + g) * hd;
+        const float inv = 1.0f / B->l[r];
+        for (int c = 0; c < hd; c++) dst[c] = B->o[r][c] * inv;
+    }
+}
+
 static void attn_tile_worker(void *arg, int ith, int nth) {
     (void)ith, (void)nth;
     attn_tile_job *j = arg;
@@ -468,6 +1088,10 @@ static void attn_tile_worker(void *arg, int ith, int nth) {
         if (task >= j->n_tiles * n_kv) return;
         // the last tiles see the most positions: hand them out first
         const int tile = j->n_tiles - 1 - task / n_kv, hk = task % n_kv;
+        if (L->kq) {
+            attn_tile_task_q8(j, B, tile, hk);
+            continue;
+        }
         const int t0 = tile * j->tile_tokens;
         const int nt = j->n - t0 < j->tile_tokens ? j->n - t0 : j->tile_tokens;
         const int R = nt * group, Rp = (R + 3) & ~3;  // rows, padded to 4 with copies of the last one
@@ -487,8 +1111,8 @@ static void attn_tile_worker(void *arg, int ith, int nth) {
             const int nk = kmax - kb + 1 < ATT_KBLK ? kmax - kb + 1 : ATT_KBLK, nkp = (nk + 3) & ~3;
             const uint16_t *kp[ATT_KBLK], *vp[ATT_KBLK];
             for (int jj = 0; jj < nkp; jj++) {
-                const size_t off = ((size_t)hk * R_ring + (size_t)((kb + (jj < nk ? jj : nk - 1)) % R_ring)) * hd;
-                kp[jj] = L->k_cache + off, vp[jj] = L->v_cache + off;
+                const size_t row = (size_t)hk * R_ring + (size_t)((kb + (jj < nk ? jj : nk - 1)) % R_ring);
+                kp[jj] = L->k_cache + row * hd, vp[jj] = L->v_cache + row * hd;
             }
             for (int r0 = 0; r0 < Rp; r0 += 4)
                 for (int j0 = 0; j0 < nkp; j0 += 4)
@@ -529,44 +1153,74 @@ void model_set_tiled_attention(int on) { g_att_tiled = on; }
 
 static void prof_add(int k);
 
-// q: [nh][hd] against the cached positions lo .. hi; out: [nh][hd]
-void model_attention(const layer *L, int nh, int lo, int hi, const float *q, float *out) {
-    const int hd = L->head_dim, n_kv = L->n_kv, group = nh / n_kv, n_pos = hi - lo + 1;
-    // enough tasks to keep every thread busy (a multiple of the thread count when one is near, since the tasks are
-    // dealt out round robin), blocks of at least 64 slots
+// blocks of the split-K decode attention over n_pos positions: a count that keeps every thread busy (a multiple of the
+// thread count when one is near, since the tasks are dealt out round robin), of a size that is a multiple of 16 and
+// at least 64, so that it changes only every 16 x blocks positions (consecutive tokens share it)
+static int att_block_size(int n_kv, int n_pos) {
     const int P = pool_size();
     int n_blocks = (2 * P + n_kv - 1) / n_kv;
-    for (int nb = n_blocks; nb < n_blocks + P && nb * n_kv <= ATT_MAX_TASKS; nb++)
+    for (int nb = n_blocks; nb < n_blocks + P && nb * n_kv <= ATT_MAX_TASKS / ATT_MAX_T; nb++)
         if (nb * n_kv % P == 0) {
             n_blocks = nb;
             break;
         }
-    if (n_blocks > (n_pos + 63) / 64) n_blocks = (n_pos + 63) / 64;
+    if (n_blocks * n_kv > ATT_MAX_TASKS / ATT_MAX_T) n_blocks = ATT_MAX_TASKS / ATT_MAX_T / n_kv;
     if (n_blocks < 1) n_blocks = 1;
-    if (n_blocks * n_kv > ATT_MAX_TASKS) n_blocks = ATT_MAX_TASKS / n_kv;
-    const int block = (n_pos + n_blocks - 1) / n_blocks;
+    const int block = ((n_pos + n_blocks - 1) / n_blocks + 15) & ~15;
+    return block > 64 ? block : 64;
+}
+
+// T consecutive tokens at positions hi .. hi + T - 1 that all see the cached positions from lo; q, out: [T][nh][hd].
+// T > 1 (8-bit cache only) reads the cache once for all of them, with each token's result exactly the one T = 1 gives.
+void model_attention_n(const layer *L, int nh, int lo, int hi, int T, const float *q, float *out) {
+    const int hd = L->head_dim, n_kv = L->n_kv, group = nh / n_kv, n_pos = hi - lo + 1;
+    const int block = att_block_size(n_kv, n_pos);
+    if (T > 1 && (!L->kq || T > ATT_MAX_T || att_block_size(n_kv, n_pos + T - 1) != block)) {
+        for (int u = 0; u < T; u++)
+            model_attention_n(L, nh, lo, hi + u, 1, q + (size_t)u * nh * hd, out + (size_t)u * nh * hd);
+        return;
+    }
+    const int n_blocks = (n_pos + T - 1 + block - 1) / block;  // the last token's
     // Q is rounded to f16 like the K cache, as llama.cpp does for the QK product
     static float q16[ATT_MAX_GROUP * 16 * 512];
-    for (int i = 0; i < nh * hd; i++) q16[i] = (float)(__fp16)q[i];
-    attn_job aj = {L, q16, nh, lo, n_pos, n_blocks, block};
+    static int8_t q8[ATT_MAX_T * ATT_MAX_GROUP * 16 * 512];
+    static float dqT[ATT_MAX_T * ATT_MAX_GROUP * 16 * 512 / QB];
+    if (L->kq) {  // the 8-bit cache: the query quantized like the K rows, per token and KV head
+        for (int u = 0; u < T; u++)
+            for (int hk = 0; hk < n_kv; hk++)
+                quantize_query(q + ((size_t)u * nh + (size_t)hk * group) * hd, group, hd,
+                               q8 + ((size_t)u * nh + (size_t)hk * group) * hd,
+                               dqT + ((size_t)u * n_kv + hk) * (hd / QB) * group);
+    } else {
+        for (int i = 0; i < nh * hd; i++) q16[i] = (float)(__fp16)q[i];
+    }
+    attn_job aj = {L, q16, q8, dqT, nh, lo, n_pos, n_blocks, block, T};
     prof_add(1);
     pool_run(attn_worker, &aj);
     prof_add(2);
-    for (int hq = 0; hq < nh; hq++) {
-        const int hk = hq / group, g = hq % group;
-        float M = -INFINITY;
-        for (int b = 0; b < n_blocks; b++) M = att_m[hk * n_blocks + b][g] > M ? att_m[hk * n_blocks + b][g] : M;
-        float *o = out + (size_t)hq * hd, Lsum = 0;
-        memset(o, 0, sizeof(float) * hd);
-        for (int b = 0; b < n_blocks; b++) {
-            const int task = hk * n_blocks + b;
-            const float w = expf(att_m[task][g] - M);
-            Lsum += att_l[task][g] * w;
-            vec_mad_f32(o, att_o[task][g], w, hd);
+    const int n_tasks = n_kv * n_blocks;
+    for (int u = 0; u < T; u++) {
+        const int nbu = (n_pos + u + block - 1) / block;  // this token's blocks
+        for (int hq = 0; hq < nh; hq++) {
+            const int hk = hq / group, g = hq % group, base = u * n_tasks + hk * n_blocks;
+            float M = -INFINITY;
+            for (int b = 0; b < nbu; b++) M = att_m[base + b][g] > M ? att_m[base + b][g] : M;
+            float *o = out + ((size_t)u * nh + hq) * hd, Lsum = 0;
+            memset(o, 0, sizeof(float) * hd);
+            for (int b = 0; b < nbu; b++) {
+                const float w = expf(att_m[base + b][g] - M);
+                Lsum += att_l[base + b][g] * w;
+                vec_mad_f32(o, att_o[base + b][g], w, hd);
+            }
+            vec_scale(o, 1.0f / Lsum, hd);
         }
-        vec_scale(o, 1.0f / Lsum, hd);
     }
     prof_add(7);
+}
+
+// q: [nh][hd] against the cached positions lo .. hi; out: [nh][hd]
+void model_attention(const layer *L, int nh, int lo, int hi, const float *q, float *out) {
+    model_attention_n(L, nh, lo, hi, 1, q, out);
 }
 
 // q: [n_head][hd] at position pos (already in the cache)
@@ -1001,7 +1655,10 @@ const float *model_forward_batch(model *m, const int *tokens, int n, int pos0, i
         run_stage(&bc, st_qk);
         PROF(1);
         if (n < 5) {  // as in model_forward (MTP verification must match it exactly)
-            for (int t = 0; t < n; t++) attention(m, L, pos0 + t, b->q + (size_t)t * HQl, b->att + (size_t)t * HQl);
+            if (n > 1 && L->kq && !(L->swa && pos0 + n - 1 - L->window + 1 > 0))  // every token sees from 0
+                model_attention_n(L, nh, 0, pos0, n, b->q, b->att);
+            else
+                for (int t = 0; t < n; t++) attention(m, L, pos0 + t, b->q + (size_t)t * HQl, b->att + (size_t)t * HQl);
         } else if (g_att_tiled) {
             static attn_tile_job tj;
             const int group = nh / L->n_kv;

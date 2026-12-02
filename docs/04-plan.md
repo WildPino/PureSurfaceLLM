@@ -70,7 +70,7 @@ llama.cpp (+15%), 57% of the bandwidth. The restated criterion needs sign-off.
       verification): ×1.49 over plain decoding on chat prompts, output identical (P3.2).
 - [x] Batched forward pass and multi-token kernels (P3.1), used for verification and prefill.
 - [x] Reduced vocabulary (32k most frequent tokens) for the draft only (FR-Spec): +3% (P3.4).
-- [ ] Q8 KV cache.
+- [x] Q8 KV cache (P4.4).
 - [x] Final quantization mix from Phase 1: UD-Q2_K_XL as shipped (P1.5–P1.6).
 
 **Gate G3 (= MVP, end of week 2)**: on real Italian chats and code, **effective speed ≥ 1.5× the G0 baseline** with
@@ -86,17 +86,18 @@ thermal state. Awaiting sign-off.
 
 - [x] Prefill GEMM: A) CPU i8mm (SMMLA) and B) zero-copy Adreno OpenCL. Chosen with the G0 data: A, ×3.08 llama.cpp
       in the same thermal state (P4.1–P4.2).
-- [ ] Split-K attention for 32k, Q8 KV. Split-K decode attention and tiled prefill attention done (P4.3); Q8 KV and
-      one cache read per MTP verification batch to do.
+- [x] Split-K attention for 32k, Q8 KV: split-K decode attention, tiled prefill attention (P4.3), 8-bit KV cache and
+      one cache read per MTP verification batch on the global layers (P4.4).
 - [ ] **Prefix cache**: snapshots of KV + linear-attention state on disk/RAM, so system prompts and documents are never
       prefilled twice.
 
 **Gate G4**: prefill ≥ 2.5× the baseline; a 32k prompt with measured TTFT; decode at 32k ≥ 80% of decode at empty
 context.
 
-**Status 2026-12-02** ([bench/RESULTS.md](../bench/RESULTS.md), P4.1–P4.3): prefill met, ×3.08 stock llama.cpp in
-the same thermal state and ×2.73 the cool baseline number (212 vs 77.6 t/s). 32k TTFT and decode at 32k still to
-measure; the attention at 32k (~17 ms per token on f16 caches) is the cost to cut first.
+**Status 2026-12-02** ([bench/RESULTS.md](../bench/RESULTS.md), P4.1–P4.4): prefill met, ×3.08 stock llama.cpp in
+the same thermal state and ×2.73 the cool baseline number (212 vs 77.6 t/s). 32k prompt: TTFT 339 s (93 t/s). Plain
+decode at 32k is 92% of decode at empty context, same thermal state: met. Prefix cache still to do; MTP at 32k gains
+little over plain decoding (12.7 vs 11.6 t/s).
 
 ## Phase 5 — Real use and wrap-up (days 22–28)
 

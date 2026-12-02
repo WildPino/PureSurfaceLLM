@@ -239,6 +239,25 @@ void run_peak_bench(void) {
     }
 }
 
+// small pseudo-random cache contents, f16 or 8-bit
+static void fill_cache(const layer *L) {
+    const size_t n = (size_t)L->kv_len * L->n_kv * L->head_dim;
+    for (size_t i = 0; i < n; i++) {
+        const float a = (float)((i * 7919) % 2001 - 1000) / 4000.0f, b = (float)((i * 104729) % 2001 - 1000) / 4000.0f;
+        if (L->kq) {
+            L->kq[i] = (int8_t)(a * 500), L->vq[i] = (int8_t)(b * 500);
+        } else {
+            const __fp16 ha = (__fp16)a, hb = (__fp16)b;
+            memcpy(&L->k_cache[i], &ha, 2);
+            memcpy(&L->v_cache[i], &hb, 2);
+        }
+    }
+    if (L->kq) {
+        const __fp16 d = (__fp16)(1.0f / 500);
+        for (size_t i = 0; i < n / 32; i++) memcpy(&L->kd[i], &d, 2), memcpy(&L->vd[i], &d, 2);
+    }
+}
+
 // decode attention (one token against the cache) on a sliding-window layer and a global layer, at several depths,
 // with the cache filled with small random values: time per call, the cache bytes it reads, and the multiply-adds
 void run_att_bench(model *m) {
@@ -249,13 +268,7 @@ void run_att_bench(model *m) {
             if (m->L[il].swa == (pass == 0)) L = &m->L[il];
         if (!L) continue;
         const int hd = L->head_dim, nkv = L->n_kv;
-        const size_t rows = (size_t)L->kv_len * nkv * hd;
-        for (size_t i = 0; i < rows; i++) {
-            const __fp16 a = (__fp16)((float)((i * 7919) % 2001 - 1000) / 4000.0f);
-            const __fp16 b = (__fp16)((float)((i * 104729) % 2001 - 1000) / 4000.0f);
-            memcpy(&L->k_cache[i], &a, 2);
-            memcpy(&L->v_cache[i], &b, 2);
-        }
+        fill_cache(L);
         float *q = (float *)malloc(sizeof(float) * nh * hd), *out = (float *)malloc(sizeof(float) * nh * hd);
         for (int i = 0; i < nh * hd; i++) q[i] = (float)((i * 31) % 17 - 8) / 8.0f;
         const int depths[] = {1024, 4096, 16384, 32768};
@@ -269,7 +282,7 @@ void run_att_bench(model *m) {
                 const double dt = now_s() - t0;
                 if (dt < best) best = dt;
             }
-            const double bytes = 2.0 * n_pos * nkv * hd * 2, fma = 2.0 * n_pos * nh * hd;
+            const double bytes = 2.0 * n_pos * nkv * hd * (L->kq ? 1.0625 : 2), fma = 2.0 * n_pos * nh * hd;
             printf("attention %s layer (%d kv heads x %d): %6d positions %8.3f ms  %6.1f GB/s  %6.1f GFMA/s\n",
                    pass == 0 ? "sliding-window" : "global", nkv, hd, n_pos, best * 1e3, bytes / best / 1e9,
                    fma / best / 1e9);
@@ -284,13 +297,7 @@ void run_att_bench_all(model *m, int depth) {
     float *q = (float *)malloc(sizeof(float) * nh * 512), *out = (float *)malloc(sizeof(float) * nh * 512);
     for (int i = 0; i < nh * 512; i++) q[i] = (float)((i * 31) % 17 - 8) / 8.0f;
     for (int il = 0; il < (int)m->hp.n_layer; il++) {
-        const layer *L = &m->L[il];
-        const size_t rows = (size_t)L->kv_len * L->n_kv * L->head_dim;
-        for (size_t i = 0; i < rows; i++) {
-            const __fp16 a = (__fp16)((float)((i * 7919) % 2001 - 1000) / 4000.0f);
-            memcpy(&L->k_cache[i], &a, 2);
-            memcpy(&L->v_cache[i], &a, 2);
-        }
+        fill_cache(&m->L[il]);
     }
     double best = 1e9, swa_s = 0, glob_s = 0;
     for (int r = 0; r < 10; r++) {
