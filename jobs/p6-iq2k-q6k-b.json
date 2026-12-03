@@ -1,21 +1,21 @@
 {
-  "slug": "psl-p6-iq2k-a",
+  "slug": "psl-p6-iq2k-q6k-b",
   "account": "acct3",
   "script": "phase1_eval.py",
+  "kernel_sources": [
+    "psl-phase1-pilot-gemma"
+  ],
   "datasets": [
     "sirwildpino/psl-gemma4-gateup-iq2k"
   ],
   "config": {
     "repo": "https://github.com/WildPino/PureSurfaceLLM",
-    "llama_repo": "https://github.com/ikawrakow/ik_llama.cpp",
-    "server_flags": [],
-    "slots": 4,
+    "slots": 8,
     "ctx_per_slot": 32768,
     "deadline_hours": 10.5,
     "tasks": {
-      "mmlu_pro": 140,
-      "ifeval": 150,
-      "humaneval": 82
+      "math500": 100,
+      "aime25": 30
     },
     "models": [
       {
@@ -28,14 +28,8 @@
         "pattern": "ffn_gate_up_exps",
         "only_type": "IQ2_XS",
         "sha256": "7d6c2d04642edc380a36f2cac16e12f8ea3d848ed48fa8d26009c43e9ede0673",
-        "extra_args": [
-          "-ctk",
-          "q8_0",
-          "-ctv",
-          "q8_0",
-          "-ts",
-          "1,2"
-        ]
+        "q6k": true,
+        "sha256_q6k": "993b9f7648f99f98c3c7ed6801cfb1273159f1bb940592455797025da07634e6"
       }
     ]
   }

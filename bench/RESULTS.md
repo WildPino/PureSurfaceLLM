@@ -970,3 +970,25 @@ the two measures.
 
 For scale: UD-Q3_K_XL → UD-Q2_K_XL adds 0.184 to the KLD, a step P1.5 could not tell apart on the task evals (−1.4
 points, p = 0.17); IQ2_XS → IQ2_KS adds 0.106, about 60% of that step, on top of it.
+
+### P6.3 — Task evals: exact Q6_K rewrite for stock llama.cpp (2026-12-03, pending)
+
+The P1.5 task evals (MMLU-Pro 140, IFEval 150, HumanEval 82 on Kaggle's 2×T4) need an engine that has the IQ2 types.
+ik_llama.cpp has them but is impractical there: it keeps a full-length KV cache for every Gemma 4 layer, so even with
+a q8_0 KV cache and `-ts 1,2` only 2 slots of 32k fit, and one MMLU-Pro item takes ~200 s (run `psl-p6-iq2ks-a2`: 20
+of 140 items in 66 minutes before it failed). The full set would need ~25 GPU hours per half.
+
+Instead, `tools/iq2_to_q6k.py` rewrites the IQ2_KS / IQ2_K tensors as Q6_K, **exactly**. Both types store a weight as
+d · s · v (d an fp16 scale per row or per 256, s an integer scale per 32 in −16..15 or per 16 in −8..7, v one of 8
+values in −31..22); Q6_K stores d per 256, an int8 scale per 16 and a 6-bit value in −32..31, which holds the same
+numbers. Checked on 1,500 random rows of every rewritten tensor: ik_llama.cpp's dequantization of the IQ2 rows and
+gguf-py's Q6_K dequantization of the rewritten rows differ by **0.0**. The files grow to 18.4 GB (the GPUs only see
+it as more VRAM), and stock llama.cpp runs them at P1.5's settings (8 slots × 32k). On the same local text stock
+llama.cpp gives PPL 47.15 for the KS rewrite against ik's 49.34 for the IQ2_KS file: the weights are the same, the
+difference is the two engines' attention and graph code, so the evals are compared against P1.5's UD-Q2_K_XL run on
+the same stock build.
+
+Jobs: `jobs/p6-iq2ks-q6k-{a,b}.json` (acct1) and `jobs/p6-iq2k-q6k-{a,b}.json` (acct3). The Kaggle script builds the
+mix from the base model and the experts-only donor dataset, checks its sha256, rewrites it and checks the rewrite's
+sha256 (`8af3f8d6…` → `bec5c0ab…` for IQ2_KS, `7d6c2d04…` → `993b9f76…` for IQ2_K). Not run yet: two of the three
+accounts hit the 30-hour weekly GPU quota on the ik runs.
