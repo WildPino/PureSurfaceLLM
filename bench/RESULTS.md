@@ -831,6 +831,16 @@ they are the top token).
 A follow-up turn re-runs the previous answer: the template writes earlier model turns without the empty thought
 channel that ends the generation prompt, so the shared prefix stops there.
 
+*Fixed 2026-12-03.* It was worse than that: the sliding-window layers keep only 512 positions beyond their window, so
+once the previous answer was longer than ~500 tokens the reuse point was out of reach and the **whole conversation**
+was prefilled again. With thinking off the server now writes earlier answers after the empty thought channel, as the
+model saw them (a departure from the GGUF's template), and the prompt extends the cached tokens. Second turn after a
+718-token answer: 750 of 776 prompt tokens reused, prompt 295 ms instead of 4,715 ms. Greedy answers from the reused
+cache and from a fresh prefill agree up to rounding (the cache written token by token and the one written by the
+batched prefill differ in the last bits; in one of two runs the 44-token answer differed by a token). With thinking
+on the history drops the reasoning, as before, so the previous answer is still prefilled again (and past ~500
+tokens of reasoning and answer, the whole conversation).
+
 ### P5.2 — Final numbers from one script (2026-12-02)
 
 `tools/final_bench.py` runs every gate measurement in one go: tokenizer, G2 agreement, G3 decode, G4 prefill and

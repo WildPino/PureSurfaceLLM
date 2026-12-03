@@ -407,6 +407,13 @@ static int format_chat(sbuf *b, const jval *messages, const jval *tools, int thi
             sb_puts(b, "<|channel>thought\n");
             sb_put(b, think->str, think->len);
             sb_puts(b, "\n<channel|>");
+        } else if (is_model && !cont && !thinking) {
+            // Not in the GGUF's template: an earlier answer is written after the empty thought channel that ended its
+            // generation prompt, i.e. as the model saw it. The prompt then extends the cached conversation token for
+            // token and only the new turn is prefilled; without it the shared prefix stopped before the previous
+            // answer, and past ~500 tokens back the sliding-window cache no longer held it, so the whole conversation
+            // was prefilled again.
+            sb_puts(b, "<|channel>thought\n<channel|>");
         }
         const int has_calls = calls && calls->t == J_ARR && calls->n;
         if (has_calls) {
