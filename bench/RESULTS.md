@@ -976,7 +976,7 @@ points, p = 0.17); IQ2_XS → IQ2_KS adds 0.106, about 60% of that step, on top 
 The P1.5 task evals (MMLU-Pro 140, IFEval 150, HumanEval 82 on Kaggle's 2×T4) need an engine that has the IQ2 types.
 ik_llama.cpp has them but is impractical there: it keeps a full-length KV cache for every Gemma 4 layer, so even with
 a q8_0 KV cache and `-ts 1,2` only 2 slots of 32k fit, and one MMLU-Pro item takes ~200 s (run `psl-p6-iq2ks-a2`: 20
-of 140 items in 66 minutes before it failed). The full set would need ~25 GPU hours per half.
+of 140 items in 66 minutes before it failed).
 
 Instead, `tools/iq2_to_q6k.py` rewrites the IQ2_KS / IQ2_K tensors as Q6_K, **exactly**. Both types store a weight as
 d · s · v (d an fp16 scale per row or per 256, s an integer scale per 32 in −16..15 or per 16 in −8..7, v one of 8
