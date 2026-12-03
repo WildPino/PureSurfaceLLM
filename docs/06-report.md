@@ -93,9 +93,10 @@ reasoning three times shorter, did not outweigh that.
 - **MTP at depth**: at 32k, verification is dominated by the experts and the sliding-window layers still read their
   cache once per verified token, so MTP gains ~10% over plain decoding there (×1.5 at short context).
 - **IQ2_XS** expert gate/up is compute bound at 40 GB/s; it is the largest remaining kernel cost in decode.
-- **Server**: one request at a time. A follow-up turn prefills only the new message, except with thinking on, where
-  the history drops the reasoning (as the template does): the previous answer is prefilled again, and when reasoning
-  and answer passed ~500 tokens, the whole conversation.
+- **Server**: one request at a time. A follow-up turn prefills only the new message; with thinking on, only when the
+  client asks to keep the reasoning in the history (`chat_template_kwargs.keep_reasoning`). Otherwise the template
+  drops it: the previous answer is prefilled again, and past ~500 tokens of reasoning and answer, the whole
+  conversation.
 
 ## Reproducing
 

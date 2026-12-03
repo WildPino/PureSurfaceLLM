@@ -12,6 +12,7 @@ typedef struct {
     const char *name;  // model id reported to clients
     int n_draft;       // MTP drafts per step (with d)
     int max_tokens;    // default completion limit
+    const char *prefix_dir;  // --prefix-cache: folder for the KV states of long first turns (server.c), or NULL
 } server_opts;
 
 // Serves until the process is stopped. d may be NULL (no speculative decoding).

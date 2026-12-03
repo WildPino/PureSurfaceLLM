@@ -31,7 +31,8 @@
 // rest), and saves the state after the prompt into FILE.
 // --serve PORT runs an OpenAI-compatible HTTP server instead (POST /v1/chat/completions; --host ADDR, default
 // 127.0.0.1; --name for the model id; -n is the default completion limit; --tok the tokenizer file, default the model
-// path with .tok).
+// path with .tok; --prefix-cache DIR keeps the KV state at the end of long first turns, e.g. an agent's system prompt
+// and tools, in DIR and reloads it for later requests that start the same way).
 // --no-att-multi runs the attention of MTP verification batches one token at a time (A/B tests).
 // --no-qk-mmla computes the global layers' 8-bit attention scores with SDOT instead of SMMLA (A/B tests).
 // --att-bench times the one-token attention on a sliding-window and a global layer at several cache depths (use --ctx).
@@ -224,7 +225,8 @@ static int on_logits(model *m, int p, int in, const float *logits, double dt, in
 
 int main(int argc, char **argv) {
     const char *path = NULL, *tokens = NULL, *dump_path = NULL, *mtp_path = NULL, *vocab_path = NULL, *ids_out = NULL,
-               *prompt_cache = NULL, *tok_path = NULL, *tokenize_path = NULL, *host = NULL, *name = NULL;
+               *prompt_cache = NULL, *prefix_dir = NULL, *tok_path = NULL, *tokenize_path = NULL, *host = NULL,
+               *name = NULL;
     int serve_port = 0;
     int n_gen = 0, threads = 10, ctx = 4096, ref = 0, quiet = 0, bench = 0, text = 0, n_done = 0, lock = 0, prefetch = 0, profile = 0,
         warm = 0, reps = 1, batch = 0, batch_check = 0, n_draft = 3, mtp_log = 0, verify_bench = 0, ab = 0, draft_n = 0, ab_batch = 0, ab_tile8 = 0, ab_att = 0;
@@ -275,6 +277,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--draft-n")) draft_n = atoi(v), i++;
         else if (!strcmp(a, "--ids-out")) ids_out = v, i++;
         else if (!strcmp(a, "--prompt-cache")) prompt_cache = v, i++;
+        else if (!strcmp(a, "--prefix-cache")) prefix_dir = v, i++;
         else if (!strcmp(a, "--tok")) tok_path = v, i++;
         else if (!strcmp(a, "--tokenize")) tokenize_path = v, i++;
         else if (!strcmp(a, "--serve")) serve_port = atoi(v), i++;
@@ -373,7 +376,7 @@ int main(int argc, char **argv) {
         snprintf(model_name, sizeof model_name, "%s", name ? name : base);
         char *dot = strrchr(model_name, '.');
         if (!name && dot) *dot = 0;
-        const server_opts so = {host, serve_port, model_name, n_draft, n_gen > 0 ? n_gen : 4096};
+        const server_opts so = {host, serve_port, model_name, n_draft, n_gen > 0 ? n_gen : 4096, prefix_dir};
         return server_run(&m, mtp_path ? &d : NULL, &tk, &so);
     }
     if (bench) {

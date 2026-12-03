@@ -362,7 +362,10 @@ static void fmt_tool_response(sbuf *b, const char *name, const jval *body) {
 }
 
 // the prompt text for messages (+ tools), ending with the generation prompt
-static int format_chat(sbuf *b, const jval *messages, const jval *tools, int thinking) {
+// keep_reasoning (not in the GGUF's template, which drops the reasoning of the turns before the last user message):
+// every model turn keeps the reasoning the client sends back, so that with thinking on the prompt still extends the
+// cached conversation and only the new message is prefilled. The context fills faster.
+static int format_chat(sbuf *b, const jval *messages, const jval *tools, int thinking, int keep_reasoning) {
     if (!messages || messages->t != J_ARR) return -1;
     const jval *msg = messages->items;
     int n = messages->n, first = 0;
@@ -403,10 +406,12 @@ static int format_chat(sbuf *b, const jval *messages, const jval *tools, int thi
         const jval *calls = json_get(&msg[i], "tool_calls");
         const jval *think = json_get(&msg[i], "reasoning_content");
         if (!truthy(think)) think = json_get(&msg[i], "reasoning");
-        if (truthy(think) && think->t == J_STR && i > last_user) {
+        if (truthy(think) && think->t == J_STR && (i > last_user || keep_reasoning)) {
             sb_puts(b, "<|channel>thought\n");
             sb_put(b, think->str, think->len);
-            sb_puts(b, "\n<channel|>");
+            // the template adds a newline before <channel|>, which the model does not write: with keep_reasoning the
+            // reasoning is written as generated, so that the tokens match the cache
+            sb_puts(b, keep_reasoning ? "<channel|>" : "\n<channel|>");
         } else if (is_model && !cont && !thinking) {
             // Not in the GGUF's template: an earlier answer is written after the empty thought channel that ended its
             // generation prompt, i.e. as the model saw it. The prompt then extends the cached conversation token for
@@ -796,6 +801,78 @@ typedef struct {
     int steps, drafted, accepted;
 } gen_stats;
 
+// --prefix-cache DIR: the first turn of a prompt (an agent's system prompt and tool declarations), when it has at least
+// PREFIX_MIN tokens, is saved once as the KV state at its end and reloaded by any later request that starts with it, so
+// that a new session prefills only its own messages. The in-memory cache cannot do this: another request in between
+// (e.g. a title request) replaces it, and the sliding-window layers keep only their last window + 512 positions, so a
+// state saved at the end of a conversation no longer holds them at the end of its first turn. One file per distinct
+// first turn (a hash of its tokens), the PREFIX_KEEP most recently used kept.
+#define PREFIX_MIN 2048
+#define PREFIX_KEEP 4
+
+static int prefix_end(const server *sv, const int *ids, int n) {
+    if (!sv->o->prefix_dir) return 0;
+    for (int i = 0; i < n - 1; i++)
+        if (ids[i] == T_TURN_END) return i + 1 >= PREFIX_MIN ? i + 1 : 0;
+    return 0;
+}
+
+static void prefix_path(char *path, size_t size, const char *dir, const int *ids, int n) {
+    uint64_t h = 0xcbf29ce484222325ull;  // FNV-1a over the token ids
+    for (int i = 0; i < n; i++)
+        for (int b = 0; b < 4; b++) h = (h ^ (uint8_t)((uint32_t)ids[i] >> (8 * b))) * 0x100000001b3ull;
+    snprintf(path, size, "%s\\%016llx-%d.state", dir, (unsigned long long)h, n);
+}
+
+static void prefix_save(server *sv, const char *path, const int *ids, int n) {
+    char dir[MAX_PATH];  // create the folder and its parents
+    snprintf(dir, sizeof dir, "%s", sv->o->prefix_dir);
+    for (char *c = dir + 1; *c; c++)
+        if ((*c == '\\' || *c == '/') && c[-1] != ':') {
+            const char sep = *c;
+            *c = 0;
+            CreateDirectoryA(dir, NULL);
+            *c = sep;
+        }
+    CreateDirectoryA(dir, NULL);
+    const double t0 = now_ms();
+    if (model_state_save(sv->m, path, ids, n) != 0) {
+        fprintf(stderr, "prefix cache: cannot write %s\n", path);
+        DeleteFileA(path);
+        return;
+    }
+    fprintf(stderr, "prefix cache: saved %d tokens in %.0f ms\n", n, now_ms() - t0);
+    // keep the PREFIX_KEEP most recently written or used files
+    char pat[MAX_PATH], old[MAX_PATH];
+    snprintf(pat, sizeof pat, "%s\\*.state", sv->o->prefix_dir);
+    for (;;) {
+        WIN32_FIND_DATAA fd;
+        HANDLE fh = FindFirstFileA(pat, &fd);
+        if (fh == INVALID_HANDLE_VALUE) return;
+        int count = 0;
+        FILETIME oldest = {0xFFFFFFFF, 0xFFFFFFFF};
+        do {
+            count++;
+            if (CompareFileTime(&fd.ftLastWriteTime, &oldest) < 0) {
+                oldest = fd.ftLastWriteTime;
+                snprintf(old, sizeof old, "%s\\%s", sv->o->prefix_dir, fd.cFileName);
+            }
+        } while (FindNextFileA(fh, &fd));
+        FindClose(fh);
+        if (count <= PREFIX_KEEP || !DeleteFileA(old)) return;
+    }
+}
+
+// marks a prefix file as used (its write time orders the files kept)
+static void prefix_touch(const char *path) {
+    HANDLE f = CreateFileA(path, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    SetFileTime(f, NULL, NULL, &now);
+    CloseHandle(f);
+}
+
 // Runs the prompt (reusing the cached prefix) and generates until a stop token, a stop string, max_tokens or the
 // context limit. Each new token goes to out (and to the client when streaming).
 static int generate(server *sv, const int *ids, int n, int max_tokens, sampler *sm, out_state *out, client *cl,
@@ -812,18 +889,37 @@ static int generate(server *sv, const int *ids, int n, int max_tokens, sampler *
         // overwritten since (rejected drafts wrote up to PSL_MAX_LOGITS positions further): prefill again
         if (L->swa && L->kv_len < m->max_ctx && sv->n_kv + PSL_MAX_LOGITS - k > L->kv_len - L->window) k = 0;
     }
+    double t0 = now_ms();
+    // prefix cache: the state at the end of a long system turn, on disk (see server_opts.prefix_dir)
+    char ppath[MAX_PATH] = {0};
+    int sys_end = prefix_end(sv, ids, n);
+    if (sys_end && k < sys_end) {
+        prefix_path(ppath, sizeof ppath, sv->o->prefix_dir, ids, sys_end);
+        const int k2 = model_state_load(m, ppath, ids, n);
+        if (k2 < 0) k = 0;  // a broken file may have written part of the cache: prefill everything
+        else if (k2 > k) {
+            fprintf(stderr, "prefix cache: %d tokens loaded in %.0f ms\n", k2, now_ms() - t0);
+            prefix_touch(ppath);
+            k = k2;
+            memcpy(sv->kv_ids, ids, sizeof(int) * (size_t)k);
+        }
+        if (k >= sys_end - 1) sys_end = 0;  // nothing to save
+    } else {
+        sys_end = 0;
+    }
     st->n_reused = k;
     m->no_softcap = greedy;  // the softcap does not move the argmax, but it shapes the sampling distribution
-    double t0 = now_ms();
     int pos = k;
     const float *logits = NULL;
     sv->n_kv = k;
     while (pos < n) {
-        const int c = n - pos < PSL_MAX_BATCH ? n - pos : PSL_MAX_BATCH;
+        int c = n - pos < PSL_MAX_BATCH ? n - pos : PSL_MAX_BATCH;
+        if (sys_end > pos && sys_end < pos + c) c = sys_end - pos;  // stop at the end of the system turn to save it
         logits = c == 1 ? model_forward(m, ids[pos], pos) : model_forward_batch(m, ids + pos, c, pos, 0);
         memcpy(sv->kv_ids + pos, ids + pos, sizeof(int) * c);
         pos += c;
         sv->n_kv = pos;
+        if (pos == sys_end) prefix_save(sv, ppath, ids, sys_end);
     }
     memcpy(sv->h_tgt, model_hidden(m, 0), sizeof(float) * m->hp.n_embd);
     st->t_prompt = now_ms() - t0;
@@ -957,7 +1053,7 @@ static void handle_chat(server *sv, SOCKET s, const jval *req) {
     const char *effort = json_str(json_get(req, "reasoning_effort"), NULL);
     if (effort) thinking = strcmp(effort, "none") != 0 && strcmp(effort, "minimal") != 0;
     sbuf prompt = {0};
-    format_chat(&prompt, messages, json_get(req, "tools"), thinking);
+    format_chat(&prompt, messages, json_get(req, "tools"), thinking, json_bool(json_get(kw, "keep_reasoning"), 0));
     const int ctx = sv->m->max_ctx;
     int *ids = (int *)malloc(sizeof(int) * (prompt.n + 2));
     const int n = tok_encode(sv->tk, prompt.p, prompt.n, 1, ids, (int)prompt.n + 2);

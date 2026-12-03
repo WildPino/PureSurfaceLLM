@@ -894,6 +894,23 @@ Cool, decode at 32k is 81% of empty context; hot it was 92% (P4.4). Cool, the we
 decodes once each, back to back after the prefill, and got 69% (10.7 vs 15.5 t/s): the empty-context run landed in a
 faster moment of the oscillating hot regime (P3.3). Alternating rounds remove that.
 
+### P5.3 — Server: thinking-on conversations and long system prompts (2026-12-03)
+
+For an agent (OpenCode): ~7k tokens of system prompt and tool declarations, thinking on, many
+short steps.
+
+- `chat_template_kwargs.keep_reasoning`: earlier model turns keep the reasoning the client sends back, written as
+  generated (the template adds a newline before `<channel|>` that the model does not write). Thinking on, second turn
+  after a 1,255-token answer: without it 0 of 403 tokens reused (the reuse point fell outside the sliding-window
+  cache, so everything was prefilled again); with it 1,283 of 1,304, prefill 441 ms instead of 3.3 s.
+- `--prefix-cache DIR`: a first turn of 2,048 tokens or more is saved as the KV state at its end (one file per
+  distinct first turn, 231 MB for 6,890 tokens, saved in 1.0 s) and loaded by later requests that start with it. A
+  new OpenCode session sends a short title request first, which replaces the in-memory cache; its first step then
+  reused 0 tokens (59 s of prefill) and now loads the 6,890-token prefix in 233 ms (prompt 0.7 s). Session of two
+  tool steps: 87 s → 29 s.
+- In a session every step reuses all but what the previous step added: 7–10k-token prompts prefilled in 0.3–3 s,
+  13–20 tokens/s of generation at that depth.
+
 ## Phase 6
 
 ### P6.1 — IQ2_KS expert gate/up (2026-12-02)
