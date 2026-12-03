@@ -33,6 +33,8 @@ build\psl.exe -m models\gemma-4-26B-A4B-it-UD-Q2_K_XL.psw --ctx 32768 --serve 80
     --mtp models\mtp-gemma-4-26B-A4B-it-Q4_0.psw --draft-vocab data\gemma4-draft-vocab.txt --draft-n 32768
 ```
 
+(`extras/opencode/` holds a personal setup that runs the OpenCode coding agent on this server.)
+
 - `engine/`: the C engine (`psl.exe`): `.psw` loader, Gemma 4 forward pass (one token or a batch), NEON kernels,
   thread pool, MTP draft head (`mtp.c`).
 - Greedy decoding with speculative drafts from Gemma 4's MTP head (`gemma4-assistant`): the head drafts a few tokens,

@@ -1,0 +1,54 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "psl/gemma4",
+  "small_model": "psl/gemma4-fast",
+  "autoupdate": false,
+  "share": "disabled",
+  "provider": {
+    "psl": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "PureSurface (local)",
+      "options": {
+        "baseURL": "http://127.0.0.1:8080/v1"
+      },
+      "models": {
+        "gemma4": {
+          "name": "Gemma 4 26B-A4B (psl)",
+          "id": "psl",
+          "tool_call": true,
+          "reasoning": true,
+          "limit": {
+            "context": 32768,
+            "output": 8192
+          },
+          "options": {
+            "chat_template_kwargs": {
+              "enable_thinking": true,
+              "keep_reasoning": true
+            }
+          }
+        },
+        "gemma4-fast": {
+          "name": "Gemma 4 26B-A4B (psl, no thinking)",
+          "id": "psl",
+          "tool_call": true,
+          "reasoning": false,
+          "limit": {
+            "context": 32768,
+            "output": 8192
+          },
+          "options": {
+            "chat_template_kwargs": {
+              "enable_thinking": false
+            }
+          }
+        }
+      }
+    }
+  },
+  "agent": {
+    "build": {
+      "prompt": "{file:./prompts/build.md}"
+    }
+  }
+}

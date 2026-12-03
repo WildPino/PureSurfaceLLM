@@ -30,3 +30,6 @@ bench/raw/
 Thumbs.db
 bench/kaggle/
 ref/
+
+# Captured OpenCode requests, for reading (extras/opencode/README.md)
+extras/opencode/reference/

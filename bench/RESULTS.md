@@ -896,7 +896,7 @@ faster moment of the oscillating hot regime (P3.3). Alternating rounds remove th
 
 ### P5.3 — Server: thinking-on conversations and long system prompts (2026-12-03)
 
-For an agent (OpenCode): ~7k tokens of system prompt and tool declarations, thinking on, many
+For an agent (OpenCode, `extras/opencode/`): ~7k tokens of system prompt and tool declarations, thinking on, many
 short steps.
 
 - `chat_template_kwargs.keep_reasoning`: earlier model turns keep the reasoning the client sends back, written as
