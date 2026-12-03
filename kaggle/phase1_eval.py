@@ -159,15 +159,26 @@ def build_mix(base, m):
     sh(f"PYTHONPATH={gguf_py} {sys.executable} /tmp/psl/tools/gguf_swap_experts.py {base} {donor} {out} "
        f"--pattern {m.get('pattern', 'ffn_gate_up_exps')} --only-type {m.get('only_type', 'IQ2_XS')}")
     os.remove(base)
+    check(out, m.get("sha256"), "mix", m["tag"], t0)
+    if m.get("q6k"):  # the IQ2 tensors rewritten exactly as Q6_K, for an engine without the IQ2 types
+        t0 = time.time()
+        q6k = out[:-len(".gguf")] + "-q6k.gguf"
+        sh(f"PYTHONPATH={gguf_py} {sys.executable} /tmp/psl/tools/iq2_to_q6k.py {out} {q6k}")
+        os.remove(out)
+        out = q6k
+        check(out, m.get("sha256_q6k"), "q6k", m["tag"], t0)
+    return out
+
+
+def check(path, want, stage, tag, t0):
     h = hashlib.sha256()
-    with open(out, "rb") as f:
+    with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(64 << 20), b""):
             h.update(chunk)
-    ok = h.hexdigest() == m.get("sha256", h.hexdigest())
-    log_event(stage="mix", model=m["tag"], seconds=round(time.time() - t0), sha256=h.hexdigest(), ok=ok)
+    ok = h.hexdigest() == (want or h.hexdigest())
+    log_event(stage=stage, model=tag, seconds=round(time.time() - t0), sha256=h.hexdigest(), ok=ok)
     if not ok:
-        raise RuntimeError("the rebuilt mix differs from the local file")
-    return out
+        raise RuntimeError(f"{path} differs from the local file")
 
 
 for m in CONFIG["models"]:
