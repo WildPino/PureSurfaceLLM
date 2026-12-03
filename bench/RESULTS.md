@@ -956,6 +956,7 @@ ik_llama.cpp's exactly and its kernels match ik's `vec_dot` (9e-5) and each othe
 
 | Expert gate/up | File | KLD vs Q8_0 (chat) | Same top | Gate/up kernel, 4 layers, 1 / 4 tokens | Plain decode | MTP (median) |
 |---|---:|---:|---:|---:|---:|---:|
+| (UD-Q3_K_XL, reference) | 12.89 GB | 0.283 | 89.7% | | | |
 | IQ2_XS | 10.55 GB | 0.467 | 86.3% | 11.0 / 20.7 ms | 1 | 1 |
 | IQ2_K | 10.66 GB | **0.457** | 85.9% | 9.4 / 20.4 ms | ×1.041 | ×1.03 |
 | IQ2_KS | 10.33 GB | 0.573 | 84.7% | 7.8 / 15.1 ms | **×1.066** | ×1.07 |
@@ -966,3 +967,6 @@ measurably further from Q8_0. IQ2_K gains less because its per-16 scales need tw
 per-32 ones: with 4 tokens (MTP verification) the kernel is no faster than IQ2_XS. Its PPL ratio on the chat corpus
 (1.109 ± 0.025) is higher than IQ2_XS's (1.046) while its KLD is lower; on 21 chunks the PPL ratio is the noisier of
 the two measures.
+
+For scale: UD-Q3_K_XL → UD-Q2_K_XL adds 0.184 to the KLD, a step P1.5 could not tell apart on the task evals (−1.4
+points, p = 0.17); IQ2_XS → IQ2_KS adds 0.106, about 60% of that step, on top of it.
