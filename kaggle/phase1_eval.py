@@ -104,7 +104,11 @@ if not server_bin:
     server_bin = "/tmp/llama.cpp/build/bin/llama-server"
     os.makedirs(os.path.join(WORK, "llama-bin"), exist_ok=True)
     for f in glob.glob("/tmp/llama.cpp/build/bin/*"):
-        if os.path.basename(f) in ("llama-server", "llama-bench") or ".so" in os.path.basename(f):
+        if os.path.basename(f) in ("llama-server", "llama-bench"):
+            shutil.copy(f, os.path.join(WORK, "llama-bin"))
+    # the shared libraries, wherever the build put them (ik_llama.cpp leaves some outside bin/)
+    for f in glob.glob("/tmp/llama.cpp/build/**/*.so*", recursive=True):
+        if os.path.isfile(f):
             shutil.copy(f, os.path.join(WORK, "llama-bin"))
     log_event(stage="llama.cpp", source="built", seconds=round(time.time() - t0))
 

@@ -37,8 +37,5 @@
         ]
       }
     ]
-  },
-  "kernel_sources": [
-    "psl-p6-iq2ks-a"
-  ]
+  }
 }
