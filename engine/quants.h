@@ -18,6 +18,9 @@ typedef block_iq4_nl block_q4_0;  // same layout: values (q - 8) instead of a co
 // bits in scales, the 5th in extra bits 8-15, minus 16) and a choice of two 4-value tables (extra bits 0-7)
 typedef struct { uint16_t extra; uint8_t scales[QK_K / 64]; uint8_t qs[QK_K / 4]; } block_iq2_ks;  // 70
 #define IQ2_KS_ROW_META 2
+// IQ2_K (ik_llama.cpp): the 2-bit layout and tables of IQ2_KS, an fp16 scale per block, a 4-bit scale (minus 8) and
+// a table choice (extra) per 16 weights
+typedef struct { uint16_t d; uint16_t extra; uint8_t scales[QK_K / 32]; uint8_t qs[QK_K / 4]; } block_iq2_k;  // 76
 
 static inline float fp16_to_f32(uint16_t h) {
     __fp16 x;

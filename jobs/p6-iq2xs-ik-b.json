@@ -1,13 +1,13 @@
 {
-  "slug": "psl-p6-iq2xs-ik-b",
-  "account": "acct2",
+  "slug": "psl-p6-iq2xs-ik-b2",
+  "account": "acct3",
   "script": "phase1_eval.py",
   "datasets": [],
   "config": {
     "repo": "https://github.com/WildPino/PureSurfaceLLM",
     "llama_repo": "https://github.com/ikawrakow/ik_llama.cpp",
     "server_flags": [],
-    "slots": 8,
+    "slots": 4,
     "ctx_per_slot": 32768,
     "deadline_hours": 10.5,
     "tasks": {
@@ -19,7 +19,15 @@
         "tag": "gemma4-26b-a4b-q2kxl-ik",
         "family": "gemma",
         "repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
-        "file": "gemma-4-26B-A4B-it-UD-Q2_K_XL.gguf"
+        "file": "gemma-4-26B-A4B-it-UD-Q2_K_XL.gguf",
+        "extra_args": [
+          "-ctk",
+          "q8_0",
+          "-ctv",
+          "q8_0",
+          "-ts",
+          "1,2"
+        ]
       }
     ]
   }

@@ -16,6 +16,7 @@ _Static_assert(sizeof(block_iq2_xs) == 74, "iq2_xs");
 _Static_assert(sizeof(block_iq3_xxs) == 98, "iq3_xxs");
 _Static_assert(sizeof(block_iq4_nl) == 18, "iq4_nl");
 _Static_assert(sizeof(block_iq2_ks) == 70, "iq2_ks");
+_Static_assert(sizeof(block_iq2_k) == 76, "iq2_k");
 
 int type_block_elems(int type) {
     switch (type) {
@@ -36,6 +37,7 @@ size_t type_block_bytes(int type) {
         case PSW_IQ3_XXS: return sizeof(block_iq3_xxs);
         case PSW_IQ4_NL: case PSW_Q4_0: return sizeof(block_iq4_nl);
         case PSW_IQ2_KS: return sizeof(block_iq2_ks);
+        case PSW_IQ2_K: return sizeof(block_iq2_k);
     }
     fprintf(stderr, "unsupported tensor type %d\n", type);
     abort();
@@ -57,6 +59,7 @@ const char *type_name(int type) {
         case PSW_IQ4_NL: return "IQ4_NL";
         case PSW_Q4_0: return "Q4_0";
         case PSW_IQ2_KS: return "IQ2_KS";
+        case PSW_IQ2_K: return "IQ2_K";
     }
     return "?";
 }
@@ -205,6 +208,19 @@ static void dq_iq2_ks(const uint8_t *src, float *y, int64_t nb) {
     }
 }
 
+static void dq_iq2_k(const block_iq2_k *x, float *y, int64_t nb) {
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = fp16_to_f32(x[i].d);
+        for (int s = 0; s < 16; s++) {  // 16 weights: bits 2 (s / 2 % 4) and up of bytes 32 (s / 8) + 16 (s % 2) + j
+            const int ls = ((x[i].scales[s / 2] >> (4 * (s & 1))) & 0xf) - 8;
+            const int8_t *v = iq2nl_values + ((x[i].extra >> s) & 1) * 4;
+            const uint8_t *qs = x[i].qs + 32 * (s / 8) + 16 * (s & 1);
+            for (int j = 0; j < 16; j++) y[16 * s + j] = d * ls * v[(qs[j] >> (2 * (s / 2 % 4))) & 3];
+        }
+        y += QK_K;
+    }
+}
+
 void dequant_row(int type, const void *src, float *dst, int64_t n) {
     const int64_t nb = n / type_block_elems(type);
     assert(n % type_block_elems(type) == 0);
@@ -221,6 +237,7 @@ void dequant_row(int type, const void *src, float *dst, int64_t n) {
         case PSW_IQ4_NL: dq_iq4_nl(src, dst, nb); return;
         case PSW_Q4_0: dq_q4_0(src, dst, nb); return;
         case PSW_IQ2_KS: dq_iq2_ks(src, dst, nb); return;
+        case PSW_IQ2_K: dq_iq2_k(src, dst, nb); return;
     }
     fprintf(stderr, "dequant_row: unsupported type %d\n", type);
     abort();

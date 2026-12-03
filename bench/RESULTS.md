@@ -940,4 +940,29 @@ The plain-decode gain is steady across rounds. The MTP ratio is less clean: the 
 their acceptance rates differ (one round of IQ2_XS accepted few drafts, ×1.44); the median is the fair figure.
 
 **Task evals** (Kaggle, 502 items as P1.5, ik_llama.cpp CUDA server, both files on the same build; jobs
-`jobs/p6-iq2ks-*` and `jobs/p6-iq2xs-ik-*`): running.
+`jobs/p6-iq2ks-*` and `jobs/p6-iq2xs-ik-*`): running. The Kaggle job downloads UD-Q2_K_XL from the hub and rebuilds the
+mix from a private dataset holding only the 29 tensors (`--donor-only`, 4.05 GB); the rebuilt file has the local
+sha256. A first run failed to start the server: ik_llama.cpp keeps a full-length KV cache for every Gemma 4 layer
+(no smaller cache for the sliding-window layers) and puts all of it on the first GPU, 28.6 GB for 8 slots of 32k. The
+jobs now run 4 slots with an 8-bit KV cache (`-ctk q8_0 -ctv q8_0`) and more of the weights on the second GPU, for both
+files.
+
+### P6.2 — IQ2_K expert gate/up (2026-12-03)
+
+IQ2_K is IQ2_KS's larger sibling: the same 2-bit layout and tables, but an fp16 scale per block of 256 and a 4-bit
+scale and a table choice per 16 weights (2.375 bpw, 76 bytes per 256 against IQ2_XS's 74). Same procedure as P6.1
+(`--custom-q "ffn_gate_up_exps=iq2_k"`, 11 minutes): **10.66 GB**, sha256 `7d6c2d04…`. Its dequantization equals
+ik_llama.cpp's exactly and its kernels match ik's `vec_dot` (9e-5) and each other as for IQ2_KS.
+
+| Expert gate/up | File | KLD vs Q8_0 (chat) | Same top | Gate/up kernel, 4 layers, 1 / 4 tokens | Plain decode | MTP (median) |
+|---|---:|---:|---:|---:|---:|---:|
+| IQ2_XS | 10.55 GB | 0.467 | 86.3% | 11.0 / 20.7 ms | 1 | 1 |
+| IQ2_K | 10.66 GB | **0.457** | 85.9% | 9.4 / 20.4 ms | ×1.041 | ×1.03 |
+| IQ2_KS | 10.33 GB | 0.573 | 84.7% | 7.8 / 15.1 ms | **×1.066** | ×1.07 |
+
+Decode ratios from `tools/ab_models.py --rounds 6 --cool 60` (raw: `bench/raw/p6-iq2k-ab.md`; plain ×1.030–1.059).
+IQ2_K keeps IQ2_XS's fidelity to Q8_0 (KLD within the error) and decodes 4% faster; IQ2_KS is 6.6% faster and
+measurably further from Q8_0. IQ2_K gains less because its per-16 scales need twice the reductions of IQ2_KS's
+per-32 ones: with 4 tokens (MTP verification) the kernel is no faster than IQ2_XS. Its PPL ratio on the chat corpus
+(1.109 ± 0.025) is higher than IQ2_XS's (1.046) while its KLD is lower; on 21 chunks the PPL ratio is the noisier of
+the two measures.
