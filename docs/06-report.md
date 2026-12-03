@@ -49,7 +49,8 @@ reasoning three times shorter, did not outweigh that.
   memory-mapped. The 10.5 GB do not all fit in the RAM left by Windows and the desktop apps; cold experts page in
   from the SSD.
 - **Decode kernels**: NEON matrix-vector products for every quantization type of the mix (Q5_K, Q6_K, Q8_0, IQ2_XS,
-  IQ4_NL), at 107–114 GB/s on large weight sets except IQ2_XS (40 GB/s, compute bound); a spinning thread pool;
+  IQ4_NL), at 107–114 GB/s on large weight sets except IQ2_XS (40 GB/s, compute bound); a thread pool that spins
+  while it has work and sleeps after 100 ms without (so an idle chat leaves the cores free);
   work split by bytes across all the matrices of a step.
 - **MTP**: Gemma 4's assistant head drafts up to 3 tokens while it is confident, with an LM head cut to the 32k most
   frequent ids; the main model verifies them in one batched pass. Each extra verified token costs ~25% of a single one.
