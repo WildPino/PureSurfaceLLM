@@ -300,11 +300,24 @@ void model_free(model *m) {
 
 static int g_pos;
 
+// Whether the comma-separated list contains the item.
+static int list_has(const char *list, const char *item) {
+    const size_t ln = strlen(item);
+    for (const char *p = strstr(list, item); p; p = strstr(p + 1, item))
+        if ((p == list || p[-1] == ',') && (p[ln] == ',' || p[ln] == 0)) return 1;
+    return 0;
+}
+
 static void dump(model *m, const char *name, int il, const float *d, int64_t ne0, int64_t ne1) {
     if (!m->dump) return;
     char nm[64];
     if (il >= 0) snprintf(nm, sizeof nm, "%s-%d", name, il);
     else snprintf(nm, sizeof nm, "%s", name);
+    // PSL_DUMP_ONLY=name1,name2-3,...: only these records, by name (every layer) or name-layer (e.g. activations for
+    // an offline study)
+    static const char *only = (const char *)1;
+    if (only == (const char *)1) only = getenv("PSL_DUMP_ONLY");
+    if (only && !list_has(only, name) && !list_has(only, nm)) return;
     const uint32_t len = (uint32_t)strlen(nm);
     const int64_t ne[4] = {ne0, ne1, 1, 1};
     const uint32_t nd = ne1 > 1 ? 2 : 1;

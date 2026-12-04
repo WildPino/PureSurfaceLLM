@@ -1019,3 +1019,62 @@ Jobs: `jobs/p6-iq2ks-q6k-{a,b}.json` (acct1) and `jobs/p6-iq2k-q6k-{a,b}.json` (
 mix from the base model and the experts-only donor dataset, checks its sha256, rewrites it and checks the rewrite's
 sha256 (`8af3f8d6…` → `bec5c0ab…` for IQ2_KS, `7d6c2d04…` → `993b9f76…` for IQ2_K). Not run yet: two of the three
 accounts hit the 30-hour weekly GPU quota on the ik runs.
+
+### P6.4 — Offline linear algebra on the 2-bit experts: Hadamard rotations and GPTQ (2026-12-04)
+
+The only 2-bit tensors of UD-Q2_K_XL are the expert gate/up matrices (W: 1408 × 2816 per expert, input
+x = the `ffn_norm_2` output of the routed tokens). Two offline ideas, both with zero runtime cost if they work, were
+measured on the **relative output error** ‖(Q − W) x‖² / ‖W x‖² of single experts, quantized from the Q8_0 file with
+ik_llama.cpp's own quantizers (`tools/quant_study/`), on tokens not used to calibrate.
+
+Activations: `psl --dump` with `PSL_DUMP_ONLY=ffn_norm_2-3,ffn_moe_probs-3,...` (the filter now takes a name or a
+name-layer), layers 3, 10, 17, 24: 4,096 tokens of the chat corpus of P6.1 and 32,768 tokens of code and docs (this
+repo's and ik_llama.cpp's C, Python and Markdown, the OpenCode prompts; 8 chunks of 4,096, run at idle priority).
+
+**Hadamard rotations: no.** W x = (W R)(Rᵀ x) for any orthogonal R, so W R could be quantized instead of W with the
+rotation applied to x at runtime (Gemma's post-norms keep it from being folded into the previous layer). R: a 2816 =
+64 × 44 Hadamard matrix (Sylvester ⊗ Paley, q = 43) or block-diagonal 256-point Hadamards, both with random signs. 16
+experts (the 4 most used of each layer), calibration and test halves of the chat corpus
+(raw: `bench/raw/p6-rotation-study.md`):
+
+| Gate/up type | No rotation | Block 256 | Full 64 × 44 |
+|---|---:|---:|---:|
+| IQ2_XS | 0.0454 | ×1.048 | ×1.051 |
+| IQ2_KS | 0.0514 | ×1.014 | ×1.014 |
+| IQ2_K | 0.0411 | ×1.022 | ×1.022 |
+
+Rotations help when weights have outliers; these do not (excess kurtosis 0.02–0.6, max/rms 3.7–4.5, against the
+Gaussian's 0 and ~3.7 at this row length). What rotation does flatten is the input: E[x_j²] has max/mean 7–27 per layer
+and 1% of the channels carry 4–8% of the energy. The importance matrix uses exactly that unevenness to spend precision
+on the channels that matter; after the rotation every channel weighs the same and the information is gone.
+
+**GPTQ (block LDLQ): yes.** With H = E[x xᵀ], the output error is tr(D H Dᵀ), D = Q − W. The columns are quantized in
+blocks of 256 (IQ2_XS and IQ2_K superblocks are independent, so a block quantizes exactly as inside a full row), and
+each block's error E₁ is pushed onto the columns not quantized yet with the least-squares optimum
+W_rest −= E₁ · U₁₁⁻¹ U₁₂, where H⁻¹ = UᵀU (upper Cholesky factor). The importance passed to the quantizer for a block
+is diag((U₁₁ᵀU₁₁)⁻¹), the diagonal of the Schur complement of H on that block: the error that compensation cannot
+remove. The file format and the kernels do not change.
+
+The catch is estimating H (2816 × 2816) for each expert. With the 2,048 chat tokens of the first half, H has rank
+2,048: GPTQ cut the calibration error 4× (0.0287 → 0.0074) and doubled the test error (0.0314 → 0.0595), pushing the
+error into directions the calibration never saw. With 26,624 calibration tokens (chat half + 6 code chunks) and
+tests on the other chat half and on 2 held-out code chunks, 8 experts (2 per layer, the most used in both tests; raw:
+`bench/raw/p6-gptq-study.md`):
+
+| H of the expert | IQ2_XS chat | IQ2_XS code | IQ2_K chat | IQ2_K code |
+|---|---:|---:|---:|---:|
+| none (plain, importance matrix) | 0.0426 | 0.0471 | 0.0385 | 0.0426 |
+| routed tokens' covariance, damping 0.3 | ×0.942 | ×0.854 | ×0.931 | ×0.847 |
+| shrunk toward the layer's: (n H_e + d H_L)/(n + d), damping 0.1 | ×0.944 | ×0.809 | ×0.939 | ×0.805 |
+| **layer correlation, expert diagonal: D_e C_L D_e, damping 0.3** | **×0.934** | **×0.813** | **×0.928** | **×0.802** |
+
+- The gain follows the calibration: −19% on held-out code (most of the calibration is code), −7% on chat (2,048
+  calibration tokens). With damping, no expert got worse.
+- The last estimate needs only one correlation matrix per layer (30 × 2816², ~1 GB in float32) plus each expert's
+  E[x_j²], which is what an importance matrix already stores. A full-model pass therefore needs one covariance
+  accumulation over a large calibration set, not 3,840 per-expert matrices (121 GB).
+- The gains add up with the format: IQ2_K with GPTQ is 16% (chat) and 27% (code) below today's IQ2_XS.
+
+Not done yet: a calibration set that matches the real use (chat, Italian and English, agent sessions with tool calls,
+code), on the order of 10⁵–10⁶ tokens; quantizing all 29 layers this way; and the measure that counts, KL divergence
+against Q8_0 and the task evals.
