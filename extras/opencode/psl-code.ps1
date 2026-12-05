@@ -2,7 +2,9 @@
 #   psl-code.cmd            OpenCode in the current folder
 #   psl-code.cmd <folder>   OpenCode in <folder>
 #   psl-code.cmd stop       stop the server
-param([string]$Target = "")
+#   psl-code.cmd -V2 [...]  OpenCode 2 (opencode.v2.json) instead of 1.x: the binary from $env:PSL_OPENCODE2,
+#                           else C:\Develop\ext\opencode2 (npm install --prefix <dir> @opencode/cli), else opencode2
+param([string]$Target = "", [switch]$V2)
 
 $here = $PSScriptRoot
 $root = Split-Path (Split-Path $here -Parent) -Parent
@@ -20,13 +22,24 @@ if ($Target -eq "stop") {
     exit 0
 }
 
-if (-not (Get-Command opencode -ErrorAction SilentlyContinue)) {
+if ($V2) {
+    $oc = $env:PSL_OPENCODE2
+    if (-not $oc) { $oc = "C:\Develop\ext\opencode2\node_modules\@opencode\cli\bin\opencode.exe" }
+    if (-not (Test-Path $oc)) { $oc = (Get-Command opencode2 -ErrorAction SilentlyContinue).Source }
+    if (-not $oc) {
+        Write-Host "OpenCode 2 is not installed: npm install --prefix C:\Develop\ext\opencode2 @opencode/cli"
+        exit 1
+    }
+} elseif (-not (Get-Command opencode -ErrorAction SilentlyContinue)) {
     Write-Host "OpenCode is not installed: npm install -g opencode-ai"
     exit 1
 }
 
 if (-not (Test-Server)) {
     if (-not (Get-Process psl -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })) {
+        # optional personal script (local\slim.ps1, not in the repo): frees RAM before the model loads
+        $slim = Join-Path $root "local\slim.ps1"
+        if (Test-Path $slim) { & $slim | Out-Host }
         $srvArgs = @(
             "-m", "models\gemma-4-26B-A4B-it-UD-Q2_K_XL-K-GPTQ.psw", "--ctx", "32768", "--serve", "$port",
             "--mtp", "models\mtp-gemma-4-26B-A4B-it-Q4_0.psw",
@@ -48,6 +61,12 @@ if (-not (Test-Server)) {
     }
 }
 
-$env:OPENCODE_CONFIG = Join-Path $here "opencode.json"
 $env:OPENCODE_DISABLE_CLAUDE_CODE = "1"  # do not import ~/.claude instructions and skills (~4k tokens of prompt)
-if ($Target) { opencode $Target } else { opencode }
+if ($V2) {
+    # --standalone: a private server that exits with the TUI, not the resident background service (RAM)
+    $env:OPENCODE_CONFIG = Join-Path $here "opencode.v2.json"
+    if ($Target) { & $oc --standalone $Target } else { & $oc --standalone }
+} else {
+    $env:OPENCODE_CONFIG = Join-Path $here "opencode.json"
+    if ($Target) { opencode $Target } else { opencode }
+}

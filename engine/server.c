@@ -1049,9 +1049,13 @@ static void handle_chat(server *sv, SOCKET s, const jval *req) {
         return;
     }
     const jval *kw = json_get(req, "chat_template_kwargs");
-    int thinking = json_bool(json_get(kw, "enable_thinking"), json_bool(json_get(req, "enable_thinking"), 0));
+    // an explicit enable_thinking wins over reasoning_effort (OpenCode 2 sends reasoning_effort "low" with its own
+    // model settings, e.g. enable_thinking false for titles); reasoning_effort alone switches thinking on unless
+    // "none" or "minimal"
+    const jval *et = json_get(kw, "enable_thinking");
+    if (!et) et = json_get(req, "enable_thinking");
     const char *effort = json_str(json_get(req, "reasoning_effort"), NULL);
-    if (effort) thinking = strcmp(effort, "none") != 0 && strcmp(effort, "minimal") != 0;
+    int thinking = et ? json_bool(et, 0) : effort ? strcmp(effort, "none") != 0 && strcmp(effort, "minimal") != 0 : 0;
     sbuf prompt = {0};
     format_chat(&prompt, messages, json_get(req, "tools"), thinking, json_bool(json_get(kw, "keep_reasoning"), 0));
     const int ctx = sv->m->max_ctx;

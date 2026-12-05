@@ -8,6 +8,7 @@ agent on the local model. It needs the built engine and the model files of the m
 extras\opencode\psl-code.cmd              # OpenCode in the current folder (starts the psl server if needed)
 extras\opencode\psl-code.cmd C:\some\repo
 extras\opencode\psl-code.cmd stop         # stop the server
+extras\opencode\psl-code.cmd -V2          # OpenCode 2 instead of 1.x (see below)
 ```
 
 - `opencode.json`: the psl server as an OpenAI-compatible provider. The main model thinks and keeps its reasoning in
@@ -28,3 +29,22 @@ Server options it relies on:
 
 The system prompt plus the tool declarations are ~7k tokens; a step of a session prefills only what the previous
 step added (typically 0.3–3 s), then generates at ~13–20 tokens/s at that depth.
+
+## OpenCode 2
+
+OpenCode 2 is a separate npm package with a new config format; `psl-code.cmd -V2` runs it next to 1.x:
+
+```powershell
+npm install --prefix C:\Develop\ext\opencode2 @opencode/cli     # or set PSL_OPENCODE2 to its opencode.exe
+```
+
+- `opencode.v2.json`: the same provider and models in the 2.x format (`providers`, `settings.baseURL`, `body`), the
+  `build` agent's `system` from `prompts/build.md`, titles by the model without thinking. 2.x also reads the 1.x file
+  (it converts it on load), but the native file is the one to edit.
+- The script starts it with `--standalone`: a private server that exits with the TUI. Otherwise 2.x keeps a
+  background service running (~230 MB, with the config it was started with); `opencode service set disabled true`
+  turns that off for good.
+- Its system prompt plus tool declarations are ~5.4k tokens (1.x: ~6.3k), so a cold first session prefills less.
+- 2.x sends `reasoning_effort: "low"` together with the model's `chat_template_kwargs`; the server lets an explicit
+  `enable_thinking` win, otherwise the title request thought for ~650 tokens (~30 s) before every first answer.
+- Sessions live in the same database as 1.x (2.x adds its own tables), so both versions keep working.
