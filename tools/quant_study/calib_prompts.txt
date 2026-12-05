@@ -1,0 +1,141 @@
+# Calibration prompts for the expert statistics (tools/quant_study/calib_gen.py), one per line. They cover the
+# intended use: chat in Italian and English, coding and agent-style work, reasoning, writing, general knowledge.
+# None comes from the evaluation sets (MMLU-Pro, IFEval, HumanEval, MATH-500, AIME) or the KL test corpus.
+Spiegami in modo semplice come funziona la decomposizione di Cholesky e perché è utile.
+Scrivi una funzione Python che trovi tutti i file duplicati in una cartella confrontando gli hash SHA-256.
+Ho un errore "ModuleNotFoundError: No module named 'scipy'" ma l'ho installato. Cosa può essere?
+Scrivi una mail cortese al mio padrone di casa per segnalare una perdita d'acqua in bagno.
+Come posso velocizzare un ciclo for in Python che elabora un milione di righe di un CSV?
+Spiega la differenza tra git merge e git rebase, e quando conviene usare l'uno o l'altro.
+Scrivi uno script PowerShell che elenchi i 20 file più grandi in C:\Users e li salvi in un CSV.
+Traduci in inglese, mantenendo il tono informale: "Ci vediamo domani al solito posto, porta le chiavi della macchina."
+Che cos'è la quantizzazione di un modello linguistico e perché riduce la memoria?
+Scrivi un test unitario con pytest per una funzione che calcola il codice fiscale italiano (solo la parte del cognome).
+Ho 3 mele, ne mangio una, poi ne compro il doppio di quelle rimaste. Quante mele ho? Ragiona passo passo.
+Spiegami il teorema spettrale per matrici simmetriche con un esempio 2x2.
+Come si configura un server SSH su Windows 11 in modo sicuro?
+Dammi una ricetta per una carbonara autentica e spiega gli errori più comuni.
+Cos'è un'architettura Mixture of Experts e quali vantaggi ha rispetto a un modello denso?
+Spiega cos'è una race condition e come la si evita in C con le operazioni atomiche.
+Il mio programma C va in crash solo in Release e non in Debug. Quali sono le cause tipiche?
+Come funziona l'algoritmo di Dijkstra? Scrivi lo pseudocodice.
+Fammi un piano di studio di 4 settimane per imparare le basi di Rust.
+Spiega la differenza tra stack e heap con esempi in C.
+Qual è la complessità di quicksort nel caso peggiore e come si evita?
+Scrivi una classe Python per una cache LRU senza usare functools.
+Cosa sono le espressioni regolari? Scrivi una regex che riconosca un indirizzo email ragionevole.
+Come si calcola l'interesse composto? Fai un esempio con 10.000 euro al 3% per 10 anni.
+Scrivi un breve racconto di fantascienza ambientato su una stazione orbitale, in 300 parole.
+Spiega cosa fa questo comando: find . -name "*.log" -mtime +7 -exec rm {} \;
+Ho bisogno di convincere il mio team ad adottare la code review obbligatoria. Dammi argomenti solidi.
+Spiega il funzionamento della cache L1, L2 e L3 di una CPU moderna.
+Scrivi una query SQL che trovi i clienti che non hanno fatto ordini negli ultimi 6 mesi.
+Come funziona HTTPS? Spiega il TLS handshake in modo chiaro.
+Che differenza c'è tra media, mediana e moda? Quando usare ciascuna?
+Scrivi un Makefile minimale per un progetto C con tre file sorgente.
+Perché la divisione tra numeri in virgola mobile può dare risultati inattesi? Fai esempi.
+Correggi la grammatica di questo testo: "Se io avrei saputo prima, non ci andavo mai a quella festa."
+Explain the difference between supervised, unsupervised and reinforcement learning with one example each.
+Write a Python script that downloads nothing but parses a local JSON Lines file and prints summary statistics per key.
+What is the time complexity of building a heap from an unsorted array, and why is it O(n)?
+Refactor this function to be more readable: def f(a):\n  r=[]\n  for i in range(len(a)):\n    if a[i]%2==0: r.append(a[i]*a[i])\n  return r
+Write a bash one-liner that counts lines of code per file extension in a repository.
+Design a REST API for a small library system: endpoints, methods, and example payloads.
+Explain what SIMD is and show a simple NEON intrinsic example that adds two float arrays.
+I get "segmentation fault (core dumped)" when running my C program. Walk me through debugging it with gdb.
+Summarize the plot of Hamlet in a short paragraph without spoilers beyond the first act.
+Write a short, friendly cover letter for a junior backend developer position.
+How does garbage collection work in Java, at a high level? Compare generational and concurrent collectors.
+Explain the singular value decomposition and one practical application.
+What is the difference between a mutex and a semaphore?
+Explain the CAP theorem with practical examples of databases on each side.
+Write a SQL schema for a blog with users, posts, comments and tags.
+How do I profile a slow Python program? Mention cProfile and line_profiler.
+Explain why matrix multiplication is associative but not commutative, with a small example.
+Write a haiku about debugging at 3 a.m.
+What are the trade-offs between microservices and a monolith for a startup?
+Explain how Docker containers differ from virtual machines.
+Write a C function that parses an integer from a string safely, handling overflow.
+What is a Bloom filter, and when would you use one?
+Explain memory-mapped files and why they are useful for loading large models.
+Describe the steps to set up a Python virtual environment and install dependencies from requirements.txt.
+How does a transformer's attention mechanism work? Explain queries, keys and values.
+What is the difference between precision and recall? Give a medical test example.
+Write a regular expression for Italian phone numbers and explain its parts.
+Explain big-endian versus little-endian with a byte-level example.
+How would you implement rate limiting in a web API?
+What are the SOLID principles? Give a one-line example for each.
+Explain eigenvalues and eigenvectors intuitively, then with a 2x2 example.
+How do I resolve a merge conflict in git step by step?
+Explain the difference between async/await and threads in Python.
+Sei un assistente di programmazione. Leggi il file src/main.c, trova perché il programma non stampa nulla e proponi una correzione minima.
+Devo rinominare una funzione usata in 40 file di un progetto Python. Qual è il modo più sicuro per farlo?
+Scrivi un piano passo passo per aggiungere il supporto ai file di configurazione YAML a un'applicazione a riga di comando in Python.
+Analizza questo stack trace e dimmi dove guardare: Traceback (most recent call last): File "app.py", line 12, in <module> main() File "app.py", line 8, in main print(data["user"]["name"]) KeyError: 'user'
+Come scriveresti un parser per file INI in C senza librerie esterne? Descrivi la struttura e poi scrivi il codice.
+Ho un repository con test che falliscono solo su Windows per via dei percorsi. Come lo sistemo in modo portabile?
+Proponi una struttura di cartelle per un progetto web con backend FastAPI e frontend React.
+Spiegami cosa fa questa funzione e se ha bug: int sum(int *a, int n) { int s; for (int i = 0; i <= n; i++) s += a[i]; return s; }
+Scrivi una GitHub Action che esegua i test Python su ogni push e pull request.
+Devo migrare un database SQLite a PostgreSQL. Quali problemi devo aspettarmi?
+Implementa in Python la ricerca binaria e scrivi tre casi di test limite.
+Come leggo un file di 20 GB in Python senza esaurire la memoria?
+Scrivi un breve README per uno strumento a riga di comando che converte immagini in PNG.
+Che cos'è il principio di indeterminazione di Heisenberg? Spiegalo senza formule e poi con una formula.
+Come funziona un motore elettrico a corrente continua?
+Raccontami brevemente la storia di Roma dalla fondazione alla caduta dell'impero d'Occidente.
+Quali sono i vantaggi e gli svantaggi dell'energia nucleare?
+Come si prepara un buon curriculum per una posizione da ingegnere del software in Italia?
+Che cos'è il debito pubblico e perché conta?
+Dammi cinque consigli pratici per dormire meglio.
+Spiega come funziona il sistema elettorale italiano in modo semplice.
+Scrivi una lettera di presentazione per un tirocinio in un laboratorio di ricerca.
+Qual è la differenza tra un virus e un batterio?
+Come si calcola la probabilità di ottenere almeno un sei lanciando quattro dadi?
+Risolvi: un rettangolo ha perimetro 30 e area 56. Quali sono i lati?
+Quanto fa la somma dei primi 100 numeri dispari? Spiega il ragionamento.
+Spiega il paradosso di Monty Hall e perché conviene cambiare porta.
+Un'auto consuma 6 litri ogni 100 km. Con 45 euro e benzina a 1,85 euro al litro, quanti km faccio?
+Spiega cos'è una derivata con un esempio fisico.
+Spiega l'integrale definito come area e calcola l'integrale di x^2 tra 0 e 3.
+Dimostra che il prodotto di due matrici ortogonali è ortogonale.
+Perché una rotazione non cambia la norma di un vettore? Spiegalo con l'algebra lineare.
+Che cos'è una proiezione ortogonale su un sottospazio? Scrivi la formula con la pseudo-inversa.
+Spiega cos'è il rango di una matrice e cosa succede quando una matrice di covarianza ha rango deficiente.
+Write a Python function that computes the Cholesky decomposition without numpy, and test it on a 3x3 matrix.
+Prove that the trace of AB equals the trace of BA.
+Explain least squares regression as a projection, and derive the normal equations.
+What is a Hadamard matrix, and why are Hadamard transforms fast?
+Explain the Schur complement and where it shows up in statistics.
+Explain Kalman filters to a software engineer with no control theory background.
+Compare quicksort, mergesort and heapsort in terms of speed, memory and stability.
+Write a Rust function that reads a CSV file and returns the sum of one column, with error handling.
+Explain lifetimes in Rust with a small example that fails to compile and its fix.
+How does a CPU branch predictor work, and how can code be written to help it?
+What happens when you type a URL into a browser and press enter?
+Write a TypeScript interface for a paginated API response and a function that fetches all pages.
+Explain the difference between optimistic and pessimistic locking in databases.
+What is Unicode normalization, and why does it matter for string comparison?
+Write a PowerShell function that retries a command up to 5 times with exponential backoff.
+Explain how to read a flame graph.
+What is tail call optimization, and does Python do it?
+Give me a step-by-step plan to debug a memory leak in a long-running C service.
+Explain the difference between latency and throughput, with an example from LLM inference.
+Why is LLM token generation usually limited by memory bandwidth rather than compute?
+Explain speculative decoding in language models and why it can speed up generation.
+What are KV caches in transformers, and how much memory do they use?
+Write an argument for and against nuclear power in two balanced paragraphs.
+Explain the water cycle to a ten-year-old.
+What were the main achievements of the Renaissance in Florence?
+How do vaccines train the immune system?
+Write a polite message declining a meeting invitation and proposing another time.
+What are good practices for writing commit messages?
+Explain the difference between "affect" and "effect" with examples.
+Hai accesso agli strumenti read, edit, bash e grep. L'utente chiede: "aggiungi un flag --verbose al nostro script build.py". Descrivi quali strumenti useresti e in che ordine, poi scrivi la modifica.
+You are a coding agent with tools read, write, edit, bash, grep and glob. The user asks: "the tests in tests/test_api.py fail after my last change, fix them". Explain your plan, then show the first tool calls you would make.
+Sei un agente di programmazione. L'utente dice: "il server HTTP risponde 500 quando il body è vuoto". Elenca le ipotesi, i file da leggere e la correzione più probabile.
+You are working in a C repository. The user asks you to add a command-line option --threads N and wire it to the thread pool. Describe the minimal change and write it.
+Scrivi un riassunto tecnico, in italiano, delle differenze tra quantizzazione a 2, 4 e 8 bit per i modelli linguistici.
+Spiegami passo passo come funziona l'attenzione con finestra scorrevole (sliding window) in un transformer.
+Quali sono le differenze tra Windows on ARM e Windows su x86 per uno sviluppatore C?
+Come posso misurare correttamente le prestazioni di un programma su un portatile che va in throttling termico?

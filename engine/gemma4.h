@@ -56,6 +56,9 @@ typedef struct {
 void model_set_kv_q8(int on);
 void model_set_qk_mmla(int on);    // 8-bit cache, global layers: scores with SMMLA (1, default) or SDOT (0)
 void model_set_att_multi(int on);  // MTP verification: one attention call per batch (1, default) or per token (0)
+// Activation statistics (offline quantization studies): for every layer of every batched forward pass, writes
+// int32 layer, n tokens, n_used; int32 expert ids [n][n_used]; float32 expert input (ffn_norm_2 output) [n][n_embd]
+void model_set_stats(FILE *f);
 int model_load(model *m, const char *path, int max_ctx);
 void model_free(model *m);
 // Prompt cache: the KV cache of positions 0 .. n - 1, which ran the tokens tokens[0 .. n), saved to a file.

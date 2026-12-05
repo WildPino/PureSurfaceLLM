@@ -55,6 +55,9 @@ static const float *get_f32(model *m, const char *name) {
 static int g_kv_q8 = 1;  // 8-bit KV cache by default (--kv f16 for the f16 cache)
 void model_set_kv_q8(int on) { g_kv_q8 = on; }
 
+static FILE *g_stats;
+void model_set_stats(FILE *f) { g_stats = f; }
+
 static float *alloc_f32(size_t n) {
     float *p = (float *)_aligned_malloc(n * sizeof(float), 64);
     if (!p) {
@@ -1842,6 +1845,12 @@ const float *model_forward_batch(model *m, const int *tokens, int n, int pos0, i
                 for (int i = 0; i < n_used; i++) tok_of[order[t * n_used + i]] = t;
         }
         PROF(5);
+        if (g_stats) {
+            const int32_t hdr[3] = {il, n, n_used};
+            fwrite(hdr, 4, 3, g_stats);
+            for (int t = 0; t < n; t++) fwrite(idx[t], 4, (size_t)n_used, g_stats);
+            fwrite(b->moe_in, 4, (size_t)n * E, g_stats);
+        }
 
         // --- dense MLP and experts: gate/up of both in one dispatch, then both down projections
         int n_it = 0;

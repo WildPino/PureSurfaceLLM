@@ -17,6 +17,8 @@
 // decoding and MTP, so that both are measured in the same thermal state. --draft-vocab ids.txt [--draft-n N] restricts
 // the drafts to the first N token ids of the file (FR-Spec, tools/draft_vocab.py); the output does not change.
 // --ids-out f writes the generated token ids of the last repetition, one per line.
+// --stats f writes the expert inputs and expert choices of every layer of the batched passes (model_set_stats), for
+// offline quantization (tools/quant_study).
 // --ab-batch B2: the odd repetitions feed the prompt in batches of B2 instead of --batch (prefill A/B in one process).
 // --no-gemm keeps the row kernels for batches of 5 tokens or more (the SMMLA GEMM is the default there).
 // --no-tile8 keeps the GEMM on 4-token tiles (A/B tests of the 8-token tiles).
@@ -226,7 +228,7 @@ static int on_logits(model *m, int p, int in, const float *logits, double dt, in
 int main(int argc, char **argv) {
     const char *path = NULL, *tokens = NULL, *dump_path = NULL, *mtp_path = NULL, *vocab_path = NULL, *ids_out = NULL,
                *prompt_cache = NULL, *prefix_dir = NULL, *tok_path = NULL, *tokenize_path = NULL, *host = NULL,
-               *name = NULL;
+               *name = NULL, *stats_path = NULL;
     int serve_port = 0;
     int n_gen = 0, threads = 10, ctx = 4096, ref = 0, quiet = 0, bench = 0, text = 0, n_done = 0, lock = 0, prefetch = 0, profile = 0,
         warm = 0, reps = 1, batch = 0, batch_check = 0, n_draft = 3, mtp_log = 0, verify_bench = 0, ab = 0, draft_n = 0, ab_batch = 0, ab_tile8 = 0, ab_att = 0;
@@ -253,6 +255,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--ctx")) ctx = atoi(v), i++;
         else if (!strcmp(a, "--kv")) model_set_kv_q8(!strcmp(v, "q8")), i++;
         else if (!strcmp(a, "--dump")) dump_path = v, i++;
+        else if (!strcmp(a, "--stats")) stats_path = v, i++;
         else if (!strcmp(a, "--ref")) ref = 1;
         else if (!strcmp(a, "-q")) quiet = 1;
         else if (!strcmp(a, "--bench")) bench = 1;
@@ -391,6 +394,15 @@ int main(int argc, char **argv) {
         model_free(&m);
         pool_shutdown();
         return 0;
+    }
+    FILE *stats = NULL;
+    if (stats_path) {
+        stats = fopen(stats_path, "wb");
+        if (!stats) {
+            fprintf(stderr, "cannot open %s\n", stats_path);
+            return 1;
+        }
+        model_set_stats(stats);
     }
     if (dump_path) {
         m.dump = fopen(dump_path, "wb");
@@ -580,6 +592,7 @@ int main(int argc, char **argv) {
         }
     }
     if (m.dump) fclose(m.dump);
+    if (stats) fclose(stats);
     if (mtp_path) mtp_free(&d);
     model_free(&m);
     pool_shutdown();

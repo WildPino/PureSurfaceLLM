@@ -1078,3 +1078,62 @@ tests on the other chat half and on 2 held-out code chunks, 8 experts (2 per lay
 Not done yet: a calibration set that matches the real use (chat, Italian and English, agent sessions with tool calls,
 code), on the order of 10⁵–10⁶ tokens; quantizing all 29 layers this way; and the measure that counts, KL divergence
 against Q8_0 and the task evals.
+
+### P6.5 — GPTQ on the whole model: IQ2_K gate/up with error compensation (2026-12-05)
+
+P6.4's method applied to all 29 IQ2 gate/up tensors (`tools/quant_study/`), offline, from the Q8_0 file.
+
+**Calibration**, 459,578 tokens, disjoint from both KL corpora:
+- 242k tokens of chat: the model's own answers (UD-Q2_K_XL, thinking on, up to 2,048 tokens) to 138 prompts, about
+  half of them in Italian (`calib_prompts.txt`). The prompts cover coding, agent tasks, reasoning, writing and general
+  knowledge. 16 prompts close to the 24 of the KL chat corpus were removed.
+- 217k tokens of code and docs: up to 1,024 tokens from each of 213 files (this repo, ik_llama.cpp's C/C++ sources, the
+  Python standard library). No Markdown or Python from llama.cpp or ik_llama.cpp, the source of the raw KL corpus.
+- Generated with `calib_gen.py` through a psl server at idle priority (MTP on, ~20 t/s, 2 hours).
+
+**Statistics.** `psl --stats` (new) writes each layer's expert input (`ffn_norm_2`) and expert choices from the batched
+prefill. `calib_stats.py` sums H_L = Σ x xᵀ per layer and Σ x_j² and the token count per expert. That is 1 GB for the
+whole model, 85 minutes at idle priority. The median expert saw 16k tokens; 170 of 3,840 saw fewer than 500, and
+their diagonal is shrunk toward the layer's (64 pseudo-tokens). The batched path's activations drift from the
+one-token path's with depth (0.2% at layer 0, ~13% at layer 10, top-k routing amplifying the 2-bit differences), but
+the covariances agree within sampling noise (8%).
+
+**Quantization.** `gptq_quant.py` uses H_e = D_e (C_L + λI) D_e with λ = 0.3. The damping is relative to each
+channel, so one Cholesky factorization per layer serves all 128 experts: (C + λI)⁻¹ = VᵀV gives U_e = V D_e⁻¹. The
+block update E₁U₁₁⁻¹U₁₂ becomes (E₁D₁)(V₁₁⁻¹V₁₂)D₂⁻¹, with the middle matrix computed once per layer. The
+quantizers are ik_llama.cpp's, called in process (`qlib.c`). A block of 256 columns quantizes to exactly the bytes it
+has inside a full row (checked for IQ2_XS and IQ2_K), so the files keep the standard formats. The run takes 12 minutes
+per type with 8 threads. On layer 10, against UD-Q2_K_XL's own bytes over all 128 experts, the output error drops by
+6.6% on chat and 23% on code.
+
+**KL divergence against Q8_0** (P6.1's setup and corpora: chat 21 chunks, raw text 20 chunks). Differences are
+paired per chunk:
+
+| Expert gate/up | Chat KLD | Same top | Raw-text KLD | Same top |
+|---|---:|---:|---:|---:|
+| IQ2_XS, UD-Q2_K_XL (unsloth) | 0.467 | 86.3% | 1.727 | 72.9% |
+| IQ2_K, plain (P6.2) | 0.457 | 85.9% | 1.788 | 72.2% |
+| **IQ2_K, GPTQ** | **0.403** | **87.0%** | **1.537** | 72.3% |
+
+- IQ2_K GPTQ against plain IQ2_K: −0.054 on chat (better in 18 of 21 chunks, t = −3.4) and −0.25 on raw text (−14%,
+  17 of 20, t = −4.2).
+- Against UD-Q2_K_XL: −0.064 on chat (−14%, t = −3.8) and −0.19 on raw text (−11%, t = −2.9).
+- Size: 10.66 GB; sha256 `6635cf7b…`.
+- It decodes with P6.2's IQ2_K kernels, 4% faster than IQ2_XS.
+- On the chat corpus that is a third of the distance from UD-Q2_K_XL to UD-Q3_K_XL (0.283), for 0.1 GB.
+- The chat PPL ratio (1.13) is the noisy measure P6.2 described.
+
+IQ2_XS, all from the Q8_0 file (chat corpus):
+
+| | Diagonal from this calibration | Diagonal from unsloth's imatrix |
+|---|---:|---:|
+| plain | 0.498 | 0.501 |
+| GPTQ | 0.472 | 0.465 |
+
+GPTQ gains 6–7% here too (t = −1.1 and −1.6, not significant on 21 chunks). It does not beat unsloth's own IQ2_XS file
+(0.467), which starts better than any plain IQ2_XS made here: unsloth likely quantized from BF16 rather than Q8_0. For
+IQ2_K, the diagonal from this calibration beats unsloth's (0.403 against 0.432, t = −2.0). Its tokens are per expert
+and include chat with reasoning.
+
+Not done: the task evals (the Kaggle P6.3 route: an exact Q6_K rewrite and a donor dataset with the 29 tensors), and
+decode speed on the Surface (it should equal IQ2_K's, same kernels).
