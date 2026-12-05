@@ -361,6 +361,22 @@ static void fmt_tool_response(sbuf *b, const char *name, const jval *body) {
     sb_puts(b, "<tool_response|>");
 }
 
+// the text of a message's content (a model's without its thinking); returns whether it wrote more than whitespace
+static int put_content(sbuf *b, const jval *content, int is_model) {
+    const size_t before = b->n;
+    if (is_model) {
+        sbuf t = {0};
+        content_text(&t, content, 0, "");
+        strip_thinking(b, t.p ? t.p : "", t.n);
+        sb_free(&t);
+    } else {
+        content_text(b, content, 1, "");
+    }
+    int has = 0;
+    for (size_t k = before; k < b->n; k++) has |= !strchr(" \n\t\r", b->p[k]);
+    return has;
+}
+
 // the prompt text for messages (+ tools), ending with the generation prompt
 // keep_reasoning (not in the GGUF's template, which drops the reasoning of the turns before the last user message):
 // every model turn keeps the reasoning the client sends back, so that with thinking on the prompt still extends the
@@ -421,6 +437,12 @@ static int format_chat(sbuf *b, const jval *messages, const jval *tools, int thi
             sb_puts(b, "<|channel>thought\n<channel|>");
         }
         const int has_calls = calls && calls->t == J_ARR && calls->n;
+        const jval *content = json_get(&msg[i], "content");
+        // Not in the GGUF's template, which writes the content after the tool responses: a model message with calls
+        // carries the text the model wrote before them (OpenAI messages put the answer after the results in a message
+        // of its own), so it goes first, as generated. After the responses it read as a comment on the results (the
+        // model then looped on it) and the prompt no longer extended the cached conversation.
+        if (has_calls && is_model) put_content(b, content, 1);
         if (has_calls) {
             for (int k = 0; k < calls->n; k++) fmt_tool_call(b, &calls->items[k]);
             prev_type = "tool_call";
@@ -437,18 +459,7 @@ static int format_chat(sbuf *b, const jval *messages, const jval *tools, int thi
                 responses = 1;
                 prev_type = "tool_response";
             }
-        const size_t before = b->n;
-        const jval *content = json_get(&msg[i], "content");
-        if (is_model) {
-            sbuf t = {0};
-            content_text(&t, content, 0, "");
-            strip_thinking(b, t.p ? t.p : "", t.n);
-            sb_free(&t);
-        } else {
-            content_text(b, content, 1, "");
-        }
-        int has_content = 0;
-        for (size_t k = before; k < b->n; k++) has_content |= !strchr(" \n\t\r", b->p[k]);
+        const int has_content = has_calls && is_model ? 0 : put_content(b, content, is_model);
         const char *next_role = NULL;
         for (int k = i + 1; k < n && !next_role; k++) {
             const char *r = json_str(json_get(&msg[k], "role"), "");
@@ -1058,6 +1069,10 @@ static void handle_chat(server *sv, SOCKET s, const jval *req) {
     int thinking = et ? json_bool(et, 0) : effort ? strcmp(effort, "none") != 0 && strcmp(effort, "minimal") != 0 : 0;
     sbuf prompt = {0};
     format_chat(&prompt, messages, json_get(req, "tools"), thinking, json_bool(json_get(kw, "keep_reasoning"), 0));
+    // after a tool response with thinking on, the prompt itself opens the thought channel: the output starts there
+    static const char open_thought[] = "<|channel>thought\n";
+    const size_t ot = sizeof open_thought - 1;
+    const int in_thought = prompt.n >= ot && !memcmp(prompt.p + prompt.n - ot, open_thought, ot);
     const int ctx = sv->m->max_ctx;
     int *ids = (int *)malloc(sizeof(int) * (prompt.n + 2));
     const int n = tok_encode(sv->tk, prompt.p, prompt.n, 1, ids, (int)prompt.n + 2);
@@ -1079,6 +1094,7 @@ static void handle_chat(server *sv, SOCKET s, const jval *req) {
     sm.rng = seed && seed->t == J_NUM ? (uint64_t)seed->num * 0x9E3779B97F4A7C15ull + 1 : (uint64_t)now_ms() * 2654435761u + 1;
     if (sm.top_p <= 0 || sm.top_p > 1) sm.top_p = 1;
     out_state out = {0};
+    out.state = in_thought ? 2 : 0;
     const jval *stop = json_get(req, "stop");
     char *stops[8];
     if (stop && stop->t == J_STR && stop->len) stops[out.n_stops++] = stop->str;
@@ -1099,6 +1115,25 @@ static void handle_chat(server *sv, SOCKET s, const jval *req) {
     gen_stats st;
     generate(sv, ids, n, max_tokens, &sm, &out, &cl, &st);
     free(ids);
+    // debugging the prefix reuse of a client: PSL_DUMP_CONTEXT=DIR writes DIR/<request number>.txt, the cached
+    // context after the request (prompt + generated tokens) as text, one token piece after another; the first line
+    // gives the prompt and reused token counts
+    const char *dump_dir = getenv("PSL_DUMP_CONTEXT");
+    if (dump_dir) {
+        char path[MAX_PATH];
+        snprintf(path, sizeof path, "%s\\%04u.txt", dump_dir, req_no);
+        FILE *f = fopen(path, "wb");
+        if (f) {
+            fprintf(f, "prompt %d reused %d context %d\n", st.n_prompt, st.n_reused, sv->n_kv);
+            char piece[256];
+            for (int i = 0; i < sv->n_kv; i++) {
+                const int len = tok_piece(sv->tk, sv->kv_ids[i], piece, (int)sizeof piece);
+                if (len > 0) fwrite(piece, 1, (size_t)len, f);
+                if (i + 1 == st.n_prompt) fputs("\x01", f);  // marks the end of the prompt
+            }
+            fclose(f);
+        }
+    }
     const char *finish = out.n_calls ? "tool_calls" : st.finish_length ? "length" : "stop";
     sbuf usage = {0};
     sb_printf(&usage,

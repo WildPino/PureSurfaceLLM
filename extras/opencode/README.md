@@ -26,6 +26,13 @@ Server options it relies on:
   outside the sliding-window cache.
 - `--prefix-cache DIR`: the KV state at the end of a long first turn (system prompt + tool declarations, ~6.9k tokens)
   is saved once (231 MB) and reloaded by new sessions in ~0.2 s instead of ~60 s of prefill. Up to 4 files.
+- After a tool response the prompt itself opens the thought channel, so the output starts as reasoning; and a model
+  message with tool calls is written text first, then the calls, as generated (the GGUF's template puts the text
+  after the tool responses). Before both fixes the reasoning after a tool result came back as answer text, the next
+  prompt replayed it after the results and closed the turn: the cache missed (up to ~1 min of prefill) and the model
+  could loop on its own words until `max_tokens`.
+- `PSL_DUMP_CONTEXT=DIR` (debugging): after each request the server writes the cached context as text to
+  `DIR\<n>.txt`, so consecutive prompts can be compared where the reuse stops.
 
 The system prompt plus the tool declarations are ~7k tokens; a step of a session prefills only what the previous
 step added (typically 0.3–3 s), then generates at ~13–20 tokens/s at that depth.
@@ -48,3 +55,5 @@ npm install --prefix C:\Develop\ext\opencode2 @opencode/cli     # or set PSL_OPE
 - 2.x sends `reasoning_effort: "low"` together with the model's `chat_template_kwargs`; the server lets an explicit
   `enable_thinking` win, otherwise the title request thought for ~650 tokens (~30 s) before every first answer.
 - Sessions live in the same database as 1.x (2.x adds its own tables), so both versions keep working.
+- A message typed while the model is still answering is queued; 2.x then sent one request without the last answer's
+  reasoning, ran it to the end and redid it with the full history (~2.5 min lost in one session). Wait for the answer.
