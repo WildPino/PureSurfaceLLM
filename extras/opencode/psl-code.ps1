@@ -28,7 +28,7 @@ if (-not (Get-Command opencode -ErrorAction SilentlyContinue)) {
 if (-not (Test-Server)) {
     if (-not (Get-Process psl -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })) {
         $srvArgs = @(
-            "-m", "models\gemma-4-26B-A4B-it-UD-Q2_K_XL.psw", "--ctx", "32768", "--serve", "$port",
+            "-m", "models\gemma-4-26B-A4B-it-UD-Q2_K_XL-K-GPTQ.psw", "--ctx", "32768", "--serve", "$port",
             "--mtp", "models\mtp-gemma-4-26B-A4B-it-Q4_0.psw",
             "--draft-vocab", "data\gemma4-draft-vocab.txt", "--draft-n", "32768",
             "--prefix-cache", (Join-Path $env:LOCALAPPDATA "psl\prefix-cache")

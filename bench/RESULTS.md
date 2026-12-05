@@ -1135,5 +1135,17 @@ GPTQ gains 6–7% here too (t = −1.1 and −1.6, not significant on 21 chunks)
 IQ2_K, the diagonal from this calibration beats unsloth's (0.403 against 0.432, t = −2.0). Its tokens are per expert
 and include chat with reasoning.
 
-Not done: the task evals (the Kaggle P6.3 route: an exact Q6_K rewrite and a donor dataset with the 29 tensors), and
-decode speed on the Surface (it should equal IQ2_K's, same kernels).
+**Speed on the Surface**, measured with `tools/ab_models.py --rounds 6 --cool 60 --prefill` against UD-Q2_K_XL. Each
+run is under the PureSurface Bench power plan, on AC (raw: `bench/raw/p6-iq2k-gptq-ab.md`):
+
+| | Mean | Median |
+|---|---:|---:|
+| Plain decode | ×1.028 | ×1.030 |
+| MTP decode | ×1.083 | ×1.09 |
+| 512-token prefill | ×1.032 | ×1.008 |
+
+These are P6.2's IQ2_K ratios (plain ×1.041), as expected: the kernels are the same. GPTQ costs nothing at run time.
+Since 2026-12-05 it is the model `extras/opencode` starts.
+
+Task evals: running on Kaggle (`jobs/p6-iq2k-gptq-q6k-{a,b}.json`, the P6.3 route: an exact Q6_K rewrite, sha256
+`61e722af…`, rebuilt from a donor dataset with the 29 tensors), next to plain IQ2_K and IQ2_KS (P6.3).

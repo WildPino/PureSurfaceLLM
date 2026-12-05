@@ -1,0 +1,36 @@
+{
+  "slug": "psl-p6-iq2k-gptq-q6k-b",
+  "account": "acct2",
+  "script": "phase1_eval.py",
+  "kernel_sources": [
+    "psl-phase1-pilot-bonsai"
+  ],
+  "datasets": [
+    "giggio253/psl-gemma4-gateup-iq2k-gptq"
+  ],
+  "config": {
+    "repo": "https://github.com/WildPino/PureSurfaceLLM",
+    "slots": 8,
+    "ctx_per_slot": 32768,
+    "deadline_hours": 10.5,
+    "tasks": {
+      "math500": 100,
+      "aime25": 30
+    },
+    "models": [
+      {
+        "tag": "gemma4-26b-a4b-q2kxl-k-gptq",
+        "family": "gemma",
+        "repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
+        "file": "gemma-4-26B-A4B-it-UD-Q2_K_XL.gguf",
+        "donor": "gemma4-gateup-IQ2_K-GPTQ-only.gguf",
+        "mix_file": "gemma-4-26B-A4B-it-UD-Q2_K_XL-K-GPTQ.gguf",
+        "pattern": "ffn_gate_up_exps",
+        "only_type": "IQ2_XS",
+        "sha256": "6635cf7b442487fd5e08fe83032590b5e65a51faff4d7644e1b1d92b5e673474",
+        "q6k": true,
+        "sha256_q6k": "61e722afd5e3fd0b2142346feac4726075933045a38f881ae0391ed13a7285bd"
+      }
+    ]
+  }
+}
