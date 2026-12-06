@@ -55,6 +55,14 @@ npm install --prefix C:\Develop\ext\opencode2 @opencode/cli     # or set PSL_OPE
 - Its system prompt plus tool declarations are ~5.4k tokens (1.x: ~6.3k), so a cold first session prefills less.
 - 2.x sends `reasoning_effort: "low"` together with the model's `chat_template_kwargs`; the server lets an explicit
   `enable_thinking` win, otherwise the title request thought for ~650 tokens (~30 s) before every first answer.
+- Compaction: by default 2.x compacts at the context minus max(15%, 16k) tokens, 16.8k of the 32k here, and starts
+  writing the summary in the background at fractions of that (~12k). With one local model that background request
+  takes the KV cache from the session, so every later step prefilled its whole history again (7–11k tokens). The
+  config sets `compaction.buffer` to `10%` (compaction at ~29.5k) and `background` to `false`. The summary uses the
+  main model on purpose: the same thinking settings keep the cached prompt, while the model without thinking would
+  prefill the whole conversation again (`<|think|>` opens the system turn and the old reasoning is dropped). If a
+  step still overflows, the server's error says "exceeds the available context size", which 2.x reads as an
+  overflow: it compacts and retries.
 - Sessions live in the same database as 1.x (2.x adds its own tables), so both versions keep working.
 - A message typed while the model is still answering is queued; 2.x then sent one request without the last answer's
   reasoning, ran it to the end and redid it with the full history (~2.5 min lost in one session). Wait for the answer.

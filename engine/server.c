@@ -1081,8 +1081,10 @@ static void handle_chat(server *sv, SOCKET s, const jval *req) {
                                    json_num(json_get(req, "max_tokens"), sv->o->max_tokens));
     if (max_tokens <= 0) max_tokens = sv->o->max_tokens;
     if (n <= 0 || n >= ctx - 1) {
-        char msg[128];
-        snprintf(msg, sizeof msg, "the prompt has %d tokens, the context %d", n, ctx);
+        // worded like llama.cpp's error: clients such as OpenCode match it and compact the conversation
+        char msg[160];
+        snprintf(msg, sizeof msg, "the request exceeds the available context size: the prompt has %d tokens, the context %d",
+                 n, ctx);
         send_error(s, 400, msg);
         free(ids);
         return;

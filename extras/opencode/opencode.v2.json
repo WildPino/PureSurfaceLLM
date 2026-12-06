@@ -3,6 +3,10 @@
   "model": "psl/gemma4",
   "update": "disable",
   "share": "disabled",
+  "compaction": {
+    "buffer": "10%",
+    "background": false
+  },
   "providers": {
     "psl": {
       "name": "PureSurface (local)",
