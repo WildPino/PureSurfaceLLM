@@ -34,8 +34,8 @@ SOFTWARE.
 
 ## OpenCode
 
-`extras/opencode/prompts/build.md` is adapted from the system prompt of OpenCode's `build` agent (https://opencode.ai),
-version 1.19.6.
+`extras/opencode/prompts/build.md` (and its copy `build.v2.md`, with OpenCode 2's tool names) is adapted from the
+system prompt of OpenCode's `build` agent (https://opencode.ai), version 1.19.6.
 
 ```
 MIT License

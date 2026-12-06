@@ -46,7 +46,8 @@ npm install --prefix C:\Develop\ext\opencode2 @opencode/cli     # or set PSL_OPE
 ```
 
 - `opencode.v2.json`: the same provider and models in the 2.x format (`providers`, `settings.baseURL`, `body`), the
-  `build` agent's `system` from `prompts/build.md`, titles by the model without thinking. 2.x also reads the 1.x file
+  `build` agent's `system` from `prompts/build.v2.md` (`build.md` with 2.x's tool names: `shell` for Bash,
+  `subagent` for Task), titles by the model without thinking. 2.x also reads the 1.x file
   (it converts it on load), but the native file is the one to edit.
 - The script starts it with `--standalone`: a private server that exits with the TUI. Otherwise 2.x keeps a
   background service running (~230 MB, with the config it was started with); `opencode service set disabled true`

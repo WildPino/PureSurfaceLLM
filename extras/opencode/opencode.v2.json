@@ -49,7 +49,7 @@
   },
   "agents": {
     "build": {
-      "system": "{file:./prompts/build.md}"
+      "system": "{file:./prompts/build.v2.md}"
     },
     "title": {
       "model": "psl/gemma4-fast"
