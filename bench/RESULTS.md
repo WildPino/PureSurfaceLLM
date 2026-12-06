@@ -998,7 +998,7 @@ the two measures.
 For scale: UD-Q3_K_XL → UD-Q2_K_XL adds 0.184 to the KLD, a step P1.5 could not tell apart on the task evals (−1.4
 points, p = 0.17); IQ2_XS → IQ2_KS adds 0.106, about 60% of that step, on top of it.
 
-### P6.3 — Task evals: exact Q6_K rewrite for stock llama.cpp (2026-12-03, pending)
+### P6.3 — Task evals: exact Q6_K rewrite for stock llama.cpp (2026-12-03, results 2026-12-06)
 
 The P1.5 task evals (MMLU-Pro 140, IFEval 150, HumanEval 82 on Kaggle's 2×T4) need an engine that has the IQ2 types.
 ik_llama.cpp has them but is impractical there: it keeps a full-length KV cache for every Gemma 4 layer, so even with
@@ -1017,8 +1017,42 @@ the same stock build.
 
 Jobs: `jobs/p6-iq2ks-q6k-{a,b}.json` (acct1) and `jobs/p6-iq2k-q6k-{a,b}.json` (acct3). The Kaggle script builds the
 mix from the base model and the experts-only donor dataset, checks its sha256, rewrites it and checks the rewrite's
-sha256 (`8af3f8d6…` → `bec5c0ab…` for IQ2_KS, `7d6c2d04…` → `993b9f76…` for IQ2_K). Not run yet: two of the three
-accounts hit the 30-hour weekly GPU quota on the ik runs.
+sha256 (`8af3f8d6…` → `bec5c0ab…` for IQ2_KS, `7d6c2d04…` → `993b9f76…` for IQ2_K). They ran on 2026-12-05, together
+with the GPTQ file of P6.5 (`jobs/p6-iq2k-gptq-q6k-{a,b}.json`); all sha256 checks passed.
+
+| Expert gate/up | MMLU-Pro (140) | MATH-500 (100) | AIME 25 (30) | IFEval (150) | HumanEval (82) | Pooled |
+|---|---:|---:|---:|---:|---:|---:|
+| UD-Q3_K_XL (P1.3, all experts 3-bit) | 0.857 | 0.980 | 0.833 | 0.960 | 1.000 | 0.934 |
+| IQ2_XS, UD-Q2_K_XL (P1.5) | 0.829 | 0.970 | 0.833 | 0.947 | 1.000 | 0.920 |
+| IQ2_KS (P6.1) | 0.814 | 0.970 | 0.733 | 0.940 | 0.988 | 0.906 |
+| IQ2_K, plain (P6.2) | 0.821 | 0.980 | 0.767 | 0.953 | 1.000 | 0.918 |
+| **IQ2_K, GPTQ (P6.5)** | **0.857** | 0.980 | 0.800 | 0.947 | 1.000 | **0.928** |
+
+Paired on the same 502 items (items only one of the two gets right, exact sign test):
+
+| Variant | Against | Only the reference right | Only the variant right | p |
+|---|---|---:|---:|---:|
+| IQ2_KS | UD-Q2_K_XL | 15 | 8 | 0.21 |
+| IQ2_K, plain | UD-Q2_K_XL | 10 | 9 | 1.00 |
+| IQ2_K, GPTQ | UD-Q2_K_XL | 9 | 13 | 0.52 |
+| IQ2_K, GPTQ | IQ2_K, plain | 10 | 15 | 0.42 |
+| IQ2_KS | UD-Q3_K_XL | 19 | 5 | 0.007 |
+| IQ2_K, plain | UD-Q3_K_XL | 12 | 4 | 0.08 |
+| IQ2_K, GPTQ | UD-Q3_K_XL | 11 | 8 | 0.65 |
+
+Findings:
+- No 2-bit variant differs significantly from UD-Q2_K_XL on this set; the order follows the KL divergence of P6.1,
+  P6.2 and P6.5 (IQ2_KS worst, GPTQ best).
+- **IQ2_KS is ruled out.** It is the only variant significantly below UD-Q3_K_XL (p = 0.007), and it thinks longer:
+  median 3,350 tokens on MATH-500 against 2,560–2,860 for the others, 12 answers cut at the budget against 4–7.
+- **IQ2_K GPTQ is the closest to UD-Q3_K_XL** (−0.6 points pooled, p = 0.65; MMLU-Pro equal at 0.857), a 2.2 GB
+  smaller file. Its gain over UD-Q2_K_XL (+0.8 points, 13 against 9 items) is in the direction the KL divergence
+  predicts but within the noise of 502 items.
+- AIME 25 (30 items) moves by one or two items between runs of the same file at this budget; its spread here is not
+  evidence on its own.
+
+**Decision: IQ2_K GPTQ (P6.5) is the final mix.** It is at least as good as UD-Q2_K_XL on every measure taken (KL
+divergence significantly better, task evals not worse), 0.1 GB larger, and faster on the Surface (P6.2's kernels).
 
 ### P6.4 — Offline linear algebra on the 2-bit experts: Hadamard rotations and GPTQ (2026-12-04)
 
@@ -1147,5 +1181,6 @@ run is under the PureSurface Bench power plan, on AC (raw: `bench/raw/p6-iq2k-gp
 These are P6.2's IQ2_K ratios (plain ×1.041), as expected: the kernels are the same. GPTQ costs nothing at run time.
 Since 2026-12-05 it is the model `extras/opencode` starts.
 
-Task evals: running on Kaggle (`jobs/p6-iq2k-gptq-q6k-{a,b}.json`, the P6.3 route: an exact Q6_K rewrite, sha256
-`61e722af…`, rebuilt from a donor dataset with the 29 tensors), next to plain IQ2_K and IQ2_KS (P6.3).
+Task evals (`jobs/p6-iq2k-gptq-q6k-{a,b}.json`, the P6.3 route: an exact Q6_K rewrite, sha256 `61e722af…`, rebuilt
+from a donor dataset with the 29 tensors): pooled 0.928 on the 502 items, against 0.920 for UD-Q2_K_XL and 0.934 for
+UD-Q3_K_XL, neither difference significant. The table and the paired tests are in P6.3.

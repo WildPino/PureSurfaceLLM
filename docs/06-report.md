@@ -43,6 +43,11 @@ smaller; expert pruning (REAP) costs 13–22 points. Gemma won on quality and on
 dense): a 32k prompt is minutes on Gemma and would be tens of minutes on Bonsai. Bonsai's advantages, 6 GB and
 reasoning three times shorter, did not outweigh that.
 
+Phase 6 replaced the 2-bit expert gate/up tensors (IQ2_XS in UD-Q2_K_XL) with IQ2_K quantized by GPTQ on a 460k-token
+calibration set, offline (P6.5). Same 502 items: 0.928, between UD-Q2_K_XL (0.920) and Q3_K_XL (0.934), neither
+difference significant (P6.3); KL divergence to Q8_0 14% lower than UD-Q2_K_XL's; 10.66 GB; decode 3–8% faster on the
+Surface. It is the model the engine runs since 2026-12-05.
+
 ## The engine (Phases 2–4)
 
 - **Weights**: `.psw`, a lossless re-layout of the GGUF (always-read tensors in one region, experts in another),
