@@ -1,82 +1,116 @@
 # PureSurfaceLLM
 
-A **smart** local LLM with 32k context and a runtime written and tuned for **one** machine only: Surface Pro 11,
-Snapdragon X Plus X1P-64-100, 16 GB unified LPDDR5x. Portability is an explicit non-goal.
+Gemma 4 26B-A4B, a 26-billion-parameter mixture-of-experts model, running locally on a Surface Pro 11 (Snapdragon X
+Plus, 16 GB of RAM shared with Windows), with a 32k-token context and an inference engine written in C for this one
+machine. Portability was never a goal: the kernels, the memory layout and every benchmark target this laptop.
 
-## Status: Phase 5 — own engine on Gemma 4 26B-A4B (UD-Q2_K_XL): decode with MTP ×1.86 llama.cpp cool, ×1.58 hot (G3 signed off); prefill ×3.09 llama.cpp; 32k context with an 8-bit KV cache (TTFT 320 s, decode at 32k 81–92% of empty context); OpenAI-compatible server. Gate G5 (daily use) signed off. Summary: [docs/06-report.md](docs/06-report.md)
+The project is finished. Each step was measured against stock llama.cpp on the same machine, and the quality checked
+at each step. The numbers below come from [bench/RESULTS.md](bench/RESULTS.md); the summary is in
+[docs/06-report.md](docs/06-report.md).
 
-| Document | Contents |
+## Results
+
+Final model, CPU only, against stock llama.cpp on the same laptop in the same thermal state (P5.2, P6.6):
+
+| | psl | stock llama.cpp |
+|---|---:|---:|
+| Decode | 31–36 tokens/s | 19–27 tokens/s |
+| Decode with MTP speculative decoding, cool | ~42 tokens/s | — |
+| Prefill, 512 tokens | ~245 tokens/s | 68–75 tokens/s |
+| 31.5k-token prompt, time to first token | 261 s | — |
+| Decode with 32k of context | 26 tokens/s | — |
+| Model file | 10.66 GB | 10.55 GB |
+
+On quality:
+- **Task evals** (502 items: MMLU-Pro, MATH-500, AIME 25, IFEval, HumanEval, thinking on): 0.928. The 3-bit
+  UD-Q3_K_XL (12.9 GB) scores 0.934, and the difference is not significant.
+- **Agreement with llama.cpp**: psl picks the same next token as llama.cpp on 97.1% of a generated sequence.
+  llama.cpp agrees with itself across its two attention paths on 96.8%: the 2-bit model is that sensitive to rounding.
+- **Speculative decoding** changes the speed, never the text: the output is byte-identical to plain greedy decoding.
+
+The machine sets the limits. Under sustained load the memory bandwidth halves (112 → 51 GB/s), so a long generation
+settles at about half the cool speed. And the 10.66 GB of weights do not fit in the RAM Windows leaves free, so rarely
+used experts are paged in from the SSD.
+
+## How it got there
+
+1. **Measuring the machine** (Phase 0): 105–119 GB/s of CPU memory bandwidth, the stock llama.cpp baselines, and the
+   thermal behaviour.
+2. **Choosing the model** on Kaggle GPUs (Phase 1). Gemma 4 26B-A4B won over Ternary Bonsai 2.5 27B and Qwen3.5-9B on
+   quality and on prefill speed: it has only 3.8B active parameters per token. Pruning experts (REAP) cost 13–22
+   points and was dropped. The 2-bit UD-Q2_K_XL mix scored like the 3-bit one.
+3. **The engine** (Phases 2–4):
+   - NEON kernels for every weight type of the file;
+   - speculative decoding with Gemma 4's own MTP draft head;
+   - an int8 matrix-multiply prefill;
+   - attention for 32k with an 8-bit KV cache.
+4. **Serving** (Phase 5): Gemma 4's tokenizer, the chat template with thinking and tool calls, and an
+   OpenAI-compatible HTTP server. It was then used daily as the backend of the OpenCode coding agent.
+5. **A better 2-bit model** (Phase 6). The experts' 2-bit weights were re-quantized offline, with error compensation
+   (GPTQ) on a calibration set of chats and code. The KL divergence to the 8-bit model dropped 14% at the same size,
+   and decode got a little faster.
+
+What did not work, or was left out:
+- **Memory bandwidth**: the decode kernels reach 57% of the bandwidth, not the 85% planned. The 2-bit expert kernels
+  are compute bound.
+- **MTP at long context** gains only ~10% at 32k.
+- **Rotating the expert weights** (Hadamard) did not lower their quantization error.
+- **The cheaper IQ2_KS type** lost quality on the evals.
+- **Not used**: the Adreno GPU and the Hexagon NPU; everything runs on the CPU cores.
+- **Not tried**: abliteration and fine-tuning.
+
+## Running it
+
+Requirements: Windows on ARM64, LLVM clang and the MSVC ARM64 libraries, Python 3.12 with numpy and llama.cpp's
+`gguf-py`. You also need the model: the GGUF of the final model, or unsloth's UD-Q2_K_XL file, plus Gemma 4's MTP
+head as GGUF. [docs/07-model.md](docs/07-model.md) says where the final model comes from and how to rebuild it.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File build.ps1          # build\psl.exe
+$env:PYTHONPATH = "C:\Develop\ext\ik_llama.cpp\gguf-py"     # ik_llama.cpp's gguf-py knows the IQ2_K type
+$m = "models\gemma-4-26B-A4B-it-UD-Q2_K_XL-K-GPTQ"
+python tools\psw_convert.py "$m.gguf" "$m.psw"              # the engine's file layout, lossless
+python tools\tok_export.py "$m.gguf" "$m.tok"               # tokenizer
+python tools\psw_convert.py models\mtp-gemma-4-26B-A4B-it-Q4_0.gguf models\mtp-gemma-4-26B-A4B-it-Q4_0.psw
+```
+
+An OpenAI-compatible server (`POST /v1/chat/completions`, streaming, tool calls, thinking through
+`chat_template_kwargs.enable_thinking`):
+
+```powershell
+build\psl.exe -m "$m.psw" --ctx 32768 --serve 8080 --mtp models\mtp-gemma-4-26B-A4B-it-Q4_0.psw `
+    --draft-vocab data\gemma4-draft-vocab.txt --draft-n 32768
+```
+
+Or one prompt from the command line: `powershell -File tools\psl.ps1 -Prompt "..." -N 256`.
+[extras/opencode](extras/opencode) runs the OpenCode coding agent on the server.
+
+## The repository
+
+| Path | Contents |
 |---|---|
-| [docs/01-hardware.md](docs/01-hardware.md) | what is in the machine, measured constraints, memory bandwidth |
-| [docs/02-models.md](docs/02-models.md) | candidates, memory/speed math, ternary research, choice |
-| [docs/03-kernels.md](docs/03-kernels.md) | runtime architecture, kernels, CPU/GPU/NPU |
-| [docs/04-plan.md](docs/04-plan.md) | phases, validation gates, Kaggle budget, risks |
-| [docs/05-runtime.md](docs/05-runtime.md) | Gemma 4 26B-A4B forward pass, per-token byte budget, engine plan |
-| [docs/06-report.md](docs/06-report.md) | final report: baseline → v0 → MTP → prefill → 32k, quality at every step, gates |
-
-## Running the engine
-
-```powershell
-powershell -ExecutionPolicy Bypass -File build.ps1 all          # build\psl.exe and build\llama-dump.exe
-$env:PYTHONPATH = "C:\Develop\ext\llama.cpp\gguf-py"
-python tools\psw_convert.py models\gemma-4-26B-A4B-it-UD-Q2_K_XL.gguf models\gemma-4-26B-A4B-it-UD-Q2_K_XL.psw
-python tools\psw_convert.py models\mtp-gemma-4-26B-A4B-it-Q4_0.gguf models\mtp-gemma-4-26B-A4B-it-Q4_0.psw   # MTP draft head
-python tools\tok_export.py models\gemma-4-26B-A4B-it-UD-Q2_K_XL.gguf models\gemma-4-26B-A4B-it-UD-Q2_K_XL.tok   # tokenizer
-powershell -File tools\psl.ps1 -Prompt "What is the capital of Italy?" -N 256
-```
-
-OpenAI-compatible server (`POST /v1/chat/completions`, streaming, tools, thinking via
-`chat_template_kwargs.enable_thinking`; `temperature: 0` is greedy and exact):
-
-```powershell
-build\psl.exe -m models\gemma-4-26B-A4B-it-UD-Q2_K_XL.psw --ctx 32768 --serve 8080 `
-    --mtp models\mtp-gemma-4-26B-A4B-it-Q4_0.psw --draft-vocab data\gemma4-draft-vocab.txt --draft-n 32768
-```
-
-(`extras/opencode/` holds a personal setup that runs the OpenCode coding agent on this server.)
-
-- `engine/`: the C engine (`psl.exe`): `.psw` loader, Gemma 4 forward pass (one token or a batch), NEON kernels,
-  thread pool, MTP draft head (`mtp.c`).
-- Greedy decoding with speculative drafts from Gemma 4's MTP head (`gemma4-assistant`): the head drafts a few tokens,
-  the main model verifies them in one batched pass. The text is exactly the plain greedy output, only faster;
-  `tools/psl.ps1` uses the head when its `.psw` is in `models/` (`-NoMtp` turns it off), and `tools/mtp_bench.py`
-  measures the speedup.
-- `tools/llama-dump`: runs llama.cpp as the reference and dumps every intermediate tensor; `tools/compare_dump.py`
-  and `tools/g2_agree.py` compare it with the engine (gate G2).
-- `engine/tokenizer.c`: Gemma 4's tokenizer, the same ids as llama.cpp's (`psl --tokenize FILE`); `engine/server.c`:
-  the HTTP server, with the chat template, tool-call parsing, sampling (speculative with the MTP head) and the KV cache
-  of the last conversation reused for the next turn. `--prompt-cache FILE` keeps a prompt's KV state on disk.
-- Measuring: `psl -m model.psw --tokens-file ids.txt -n 128 -q -r 6 --profile` runs prompt + generation six times in one
-  process and prints the time per phase; `psl -m model.psw --bench` prints the kernel throughput per weight type.
-  Current numbers are in [bench/RESULTS.md](bench/RESULTS.md); `python tools/final_bench.py` re-measures every gate
-  number in one run (about an hour, `--only G3` for one step).
-
-## In short
-
-Two candidates were compared with real measurements (Phases 0–1); gate G1 chose Gemma 4 26B-A4B:
-
-- **Ternary Bonsai 2.5 27B**: ternary, 5.9 GB, the smartest option. Kernels to write: ternary GEMV on NEON plus a
-  Hadamard transform. Nothing optimized exists for ARM CPUs today.
-- **Gemma 4 26B-A4B**: MoE with 3.8B active parameters. Faster, especially on prefill, and elastic with RAM thanks to
-  mmap'd experts.
-
-The runtime is C/C++ and specialized for a single model. Decode runs on the CPU (NEON); prefill runs on the CPU (i8mm)
-or on the Adreno GPU via OpenCL. Weights are kept as one copy in unified memory.
+| `engine/` | the engine, `psl.exe`: model loader, Gemma 4 forward pass, NEON kernels, MTP, tokenizer, HTTP server |
+| `tools/` | model conversion, benchmarks (`final_bench.py` re-measures every number in about an hour), the quantization study (`quant_study/`) |
+| `kaggle/`, `jobs/` | the task evals run on Kaggle |
+| `bench/RESULTS.md` | every measurement, with its method and raw files |
+| [docs/01-hardware.md](docs/01-hardware.md) | the machine and its measured limits |
+| [docs/02-models.md](docs/02-models.md) | the candidate models and the choice |
+| [docs/03-kernels.md](docs/03-kernels.md) | runtime architecture and kernels |
+| [docs/04-plan.md](docs/04-plan.md) | the phases and their validation gates |
+| [docs/05-runtime.md](docs/05-runtime.md) | Gemma 4's forward pass and per-token byte budget |
+| [docs/06-report.md](docs/06-report.md) | final report |
+| [docs/07-model.md](docs/07-model.md) | the final model and how to rebuild it |
 
 ## Main sources
 
-- Ternary Bonsai 2.5 27B: https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF
-- openset-llm (Bonsai on x86 CPUs, 17–20 t/s with MTP): https://github.com/opensetlabs/openset-llm
-- CAT-Q (post-training ternary): https://arxiv.org/abs/2606.26650 · ScaleQ-1.58: https://arxiv.org/abs/2608.01078
-- Qwen3.5-9B model card and config: https://huggingface.co/Qwen/Qwen3.5-9B
 - Gemma 4 model card: https://gemma.ai/models/gemma-4/model-card/
+- unsloth's Gemma 4 GGUF files: https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF
+- ik_llama.cpp (IQ2_K, IQ2_KS): https://github.com/ikawrakow/ik_llama.cpp
+- Ternary Bonsai 2.5 27B: https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF
+- Qwen3.5-9B: https://huggingface.co/Qwen/Qwen3.5-9B
 - REAP (MoE expert pruning, ICLR 2026): https://arxiv.org/abs/2510.13999
 - llama.cpp on Snapdragon X, community benchmarks: https://github.com/ggml-org/llama.cpp/discussions/8336
-- Qualcomm, Adreno OpenCL backend (IWOCL 2025/2026): https://www.iwocl.org/wp-content/uploads/IWOCL-2026-Wang-Llamacpp.pdf
 - Chips and Cheese, Adreno X1: https://old.chipsandcheese.com/2024/07/04/the-snapdragon-x-elites-adreno-igpu/
-- llama.cpp Hexagon NPU backend: https://github.com/ggml-org/llama.cpp/tree/master/docs/backend/snapdragon
-- Qualcomm QMX (SME): https://www.qualcomm.com/developer/blog/2026/04/llama-models-acceleration-on-cpu-qmx.
-  **Not applicable**: our Oryon v1 has no SME.
 
 ## License
 

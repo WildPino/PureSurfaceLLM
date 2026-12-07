@@ -116,8 +116,15 @@ of the OpenCode coding agent, no crashes; the three server bugs it found are fix
 
 ## Phase 6 — Only if time allows
 
+Done instead of the original list: a better 2-bit quantization of the experts (P6.1–P6.6, [07-model.md](07-model.md)):
+IQ2_KS and IQ2_K kernels, offline Hadamard rotations (no gain) and GPTQ over the whole model. IQ2_K GPTQ is the final
+model, checked on the Kaggle task evals and with the final-numbers script.
+
+Not done, left as future work:
 - Hexagon NPU for prefill.
-- Quantization "healing" with LoRA/distillation from the bf16 model's logits (Kaggle).
+- Quantization "healing" with LoRA/distillation from the bf16 model's logits; a tool-use LoRA for coding agents.
+- Abliteration (offline refusal removal).
+- An IQ2_K kernel for several tokens at once, to make MTP verification cheaper.
 - The other candidate model as a second engine.
 
 ---

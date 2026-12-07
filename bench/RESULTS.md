@@ -1194,3 +1194,34 @@ Since 2026-12-05 it is the model `extras/opencode` starts.
 Task evals (`jobs/p6-iq2k-gptq-q6k-{a,b}.json`, the P6.3 route: an exact Q6_K rewrite, sha256 `61e722af…`, rebuilt
 from a donor dataset with the 29 tensors): pooled 0.928 on the 502 items, against 0.920 for UD-Q2_K_XL and 0.934 for
 UD-Q3_K_XL, neither difference significant. The table and the paired tests are in P6.3.
+
+### P6.6 — Final numbers on the final model (2026-12-07)
+
+`tools/final_bench.py --model models\gemma-4-26B-A4B-it-UD-Q2_K_XL-K-GPTQ --ref <its Q6_K rewrite>`, under the
+PureSurface Bench plan, on AC (raw: `bench/raw/final-gptq-20261207.md`, `final-gptq-20261207-g3.md`). psl runs the
+IQ2_K GPTQ model; llama.cpp's decode and prefill baseline stays UD-Q2_K_XL, the best file stock llama.cpp can run.
+For G2, llama.cpp scores the exact Q6_K rewrite of the GPTQ file (sha256 `61e722af…`, the file of the task evals),
+so both engines see the same weights.
+
+| Gate | Measure | UD-Q2_K_XL (P5.2) | IQ2_K GPTQ |
+|---|---|---:|---:|
+| — | tokenizer, ids identical to llama.cpp's | 7/7 documents | 8/8 documents (18,486 tokens) |
+| G2 | top-1 agreement with llama.cpp FA, all / margin > 0.5 | 97.5% / 98.9% | **97.1% / 99.0%** |
+| G2 | llama.cpp's own no-FA agreement (noise floor) | 97.8% / 99.0% | 96.8% / 98.9% |
+| G3 | plain decode / llama.cpp tg128 | ×1.42 | **×1.43** |
+| G3 | MTP decode / llama.cpp tg128 | ×1.86 | ×1.39 (hot, see below) |
+| G4 | prefill, 512 tokens / llama.cpp pp512 | ×3.09 | **×3.58** (psl 241–252 t/s) |
+| G4 | TTFT, ~31.5k-token prompt | 320 s | **261 s** (120.6 t/s) |
+| G4 | decode at 32k / empty context | 81% | 76% (26.0 / 34.0 t/s) |
+
+- **G2**: psl agrees with llama.cpp more than llama.cpp agrees with itself across its two attention paths, on all
+  positions and above every margin; at margin > 2 psl matches 586 of 586.
+- **G3**: plain decode is P5.2's ratio (31–36 t/s against llama.cpp's 19–27). MTP decode came out at ×1.39, below
+  P5.2's ×1.86, and the cause is the thermal state, not the model: the machine was charging after an hour and a
+  half of benchmarks, and within one `--ab` process the MTP verification step slowed from 39 to 66 ms. The script
+  takes the last, hottest repetition. A direct A/B straight after, from a cool start (60 s idle, same prompt), gave
+  42.1 t/s with MTP for the GPTQ model against 38.8 for UD-Q2_K_XL (×1.08, as P6.5), with 66% of the drafts
+  accepted for both.
+- **G4**: llama.cpp's pp512 was 68–69 t/s here against 75 in P5.2 (warmer machine), which makes part of the ×3.58;
+  P6.5's paired A/B put the GPTQ model's 512-token prefill at ×1.03 UD-Q2_K_XL's. The TTFT is psl alone: 261 s
+  against 320 s, a larger gain than that A/B, not investigated further.

@@ -9,7 +9,7 @@ param(
     [int]$Threads = 10,
     [switch]$NoThink,
     [switch]$NoMtp,
-    [string]$Model = "models\gemma-4-26B-A4B-it-UD-Q2_K_XL",
+    [string]$Model = "models\gemma-4-26B-A4B-it-UD-Q2_K_XL-K-GPTQ",
     [string]$Head = "models\mtp-gemma-4-26B-A4B-it-Q4_0.psw"
 )
 # not "Stop": Windows PowerShell 5.1 turns any stderr line of a native program into a terminating error

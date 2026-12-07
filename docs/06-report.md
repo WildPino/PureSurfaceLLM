@@ -7,8 +7,10 @@ and raw files of each measurement are.
 
 ## In one table
 
-The model is **Gemma 4 26B-A4B, UD-Q2_K_XL** (10.5 GB, 3.8B active parameters per token), run by `psl`, the C engine
-in `engine/`. The baseline is stock llama.cpp `779b413` on the same file, CPU, on the same machine.
+The model is **Gemma 4 26B-A4B** (3.8B active parameters per token), run by `psl`, the C engine in `engine/`:
+Phases 2–5 on unsloth's UD-Q2_K_XL (10.5 GB), the final model since Phase 6 the same file with its 2-bit expert
+gate/up re-quantized as IQ2_K with GPTQ (10.66 GB, [07-model.md](07-model.md)). The baseline is stock llama.cpp
+`779b413` on UD-Q2_K_XL, CPU, on the same machine.
 
 | Step | Decode (t/s) | Prefill, 512 tokens (t/s) | 32k context | Quality check at this step |
 |---|---:|---:|---|---|
@@ -19,6 +21,7 @@ in `engine/`. The baseline is stock llama.cpp `779b413` on the same file, CPU, o
 | + 8-bit KV cache, shared cache reads in verification (P4.4) | — | — | TTFT 339 s for 31.6k tokens; decode 92% of empty context hot | top-1 97.8% |
 | + prompt cache, tokenizer, HTTP server (P4.5, P5.1) | — | — | a 3.2k document re-asked in 2.0 s instead of 23.6 | tokenizer ids identical to llama.cpp's; prompt cache bit-identical |
 | Final run, one script (P5.2) | cool: 33.3 plain, 43.5 MTP (×1.86 llama.cpp) | 231 (×3.09 llama.cpp) | TTFT 320 s for 31.4k tokens; decode 25.7 t/s, 81% of empty context cool | top-1 97.5%, llama.cpp's own 97.8%; tokenizer identical |
+| Final model, IQ2_K GPTQ experts (P6.5–P6.6) | 31–36 plain (×1.43 llama.cpp); MTP ×1.08 the UD-Q2_K_XL model's, from a cool start | 241–252 (×3.58) | TTFT 261 s for 31.5k tokens; decode 26.0 t/s, 76% of empty context | top-1 97.1%, llama.cpp's own 96.8%; task evals 0.928 vs 0.920 |
 
 "Cool" and "hot" matter on this machine: under sustained decode the memory bandwidth halves (112 → 51 GB/s, P3.3),
 so the same engine decodes at ~33 t/s after a pause and ~17 t/s after minutes of load. Engines are compared in the
@@ -46,7 +49,9 @@ reasoning three times shorter, did not outweigh that.
 Phase 6 replaced the 2-bit expert gate/up tensors (IQ2_XS in UD-Q2_K_XL) with IQ2_K quantized by GPTQ on a 460k-token
 calibration set, offline (P6.5). Same 502 items: 0.928, between UD-Q2_K_XL (0.920) and Q3_K_XL (0.934), neither
 difference significant (P6.3); KL divergence to Q8_0 14% lower than UD-Q2_K_XL's; 10.66 GB; decode 3–8% faster on the
-Surface. It is the model the engine runs since 2026-12-05.
+Surface. It is the model the engine runs since 2026-12-05; [07-model.md](07-model.md) rebuilds it. Two cheaper
+routes were measured first and dropped: IQ2_KS (smaller and faster, but the only variant significantly below
+Q3_K_XL on the task evals) and Hadamard rotations of the expert inputs (no gain on Gemma's experts, P6.4).
 
 ## The engine (Phases 2–4)
 
@@ -97,7 +102,10 @@ Surface. It is the model the engine runs since 2026-12-05.
   after other heavy apps is slower while experts page back in.
 - **MTP at depth**: at 32k, verification is dominated by the experts and the sliding-window layers still read their
   cache once per verified token, so MTP gains ~10% over plain decoding there (×1.5 at short context).
-- **IQ2_XS** expert gate/up is compute bound at 40 GB/s; it is the largest remaining kernel cost in decode.
+- **2-bit expert gate/up** kernels are compute bound (IQ2_XS at 40 GB/s; the final model's IQ2_K decodes ~4% faster);
+  they are the largest remaining kernel cost in decode.
+- **Heat during benchmarks**: MTP loses the most when the chip is hot; the final run measured it at ×1.39 llama.cpp
+  at the end of a long session, against ×1.86 cool (P6.6).
 - **Server**: one request at a time. A follow-up turn prefills only the new message; with thinking on, only when the
   client asks to keep the reasoning in the history (`chat_template_kwargs.keep_reasoning`). Otherwise the template
   drops it: the previous answer is prefilled again, and past ~500 tokens of reasoning and answer, the whole
@@ -106,8 +114,10 @@ Surface. It is the model the engine runs since 2026-12-05.
 ## Reproducing
 
 ```powershell
-python tools\final_bench.py              # tokenizer, G2, G3, G4 prefill, 32k; about an hour
+python tools\final_bench.py              # tokenizer, G2, G3, G4 prefill, 32k on UD-Q2_K_XL; about an hour
 python tools\final_bench.py --only G3    # one step
+python tools\final_bench.py --model models\gemma-4-26B-A4B-it-UD-Q2_K_XL-K-GPTQ `
+    --ref models\gemma-4-26B-A4B-it-UD-Q2_K_XL-K-GPTQ-q6k.gguf   # the final model (P6.6)
 ```
 
 Power plan "PureSurface Bench" (P0.2), AC power, nothing else running. The script writes a markdown summary to
