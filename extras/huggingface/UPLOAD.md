@@ -31,10 +31,10 @@ before uploading:
 3. Create the repository and upload. The GGUF upload resumes if it is interrupted; run the same command again.
 
    ```powershell
-   hf repos create WildPino/gemma-4-26B-A4B-it-IQ2_K-GPTQ-GGUF --repo-type model
-   hf upload WildPino/gemma-4-26B-A4B-it-IQ2_K-GPTQ-GGUF extras\huggingface\README.md README.md
-   hf upload WildPino/gemma-4-26B-A4B-it-IQ2_K-GPTQ-GGUF models\mtp-gemma-4-26B-A4B-it-Q4_0.gguf mtp-gemma-4-26B-A4B-it-Q4_0.gguf
-   hf upload WildPino/gemma-4-26B-A4B-it-IQ2_K-GPTQ-GGUF models\gemma-4-26B-A4B-it-UD-Q2_K_XL-K-GPTQ.gguf gemma-4-26B-A4B-it-UD-Q2_K_XL-K-GPTQ.gguf
+   hf repos create SirWildPino/gemma-4-26B-A4B-it-IQ2_K-GPTQ-GGUF --repo-type model
+   hf upload SirWildPino/gemma-4-26B-A4B-it-IQ2_K-GPTQ-GGUF extras\huggingface\README.md README.md
+   hf upload SirWildPino/gemma-4-26B-A4B-it-IQ2_K-GPTQ-GGUF models\mtp-gemma-4-26B-A4B-it-Q4_0.gguf mtp-gemma-4-26B-A4B-it-Q4_0.gguf
+   hf upload SirWildPino/gemma-4-26B-A4B-it-IQ2_K-GPTQ-GGUF models\gemma-4-26B-A4B-it-UD-Q2_K_XL-K-GPTQ.gguf gemma-4-26B-A4B-it-UD-Q2_K_XL-K-GPTQ.gguf
    ```
 
 4. Open the page and check that the card renders, the license reads Apache 2.0 and the base model links to
