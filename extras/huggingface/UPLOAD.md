@@ -39,7 +39,10 @@ before uploading:
 
 4. Open the page and check that the card renders, the license reads Apache 2.0 and the base model links to
    `google/gemma-4-26B-A4B-it`.
-5. Optional: link the model from the repo's README, where `docs/07-model.md` says where to get it.
+5. Link the model from the repo's README and `docs/07-model.md`.
+
+Published on 2026-12-07 as
+[SirWildPino/gemma-4-26B-A4B-it-IQ2_K-GPTQ-GGUF](https://huggingface.co/SirWildPino/gemma-4-26B-A4B-it-IQ2_K-GPTQ-GGUF).
 
 ## License
 

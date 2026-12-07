@@ -8,11 +8,14 @@ embeddings) is unsloth's, byte for byte.
 | | |
 |---|---|
 | File | `gemma-4-26B-A4B-it-UD-Q2_K_XL-K-GPTQ.gguf`, 10.66 GB, sha256 `6635cf7b442487fd5e08fe83032590b5e65a51faff4d7644e1b1d92b5e673474` |
+| Download | [SirWildPino/gemma-4-26B-A4B-it-IQ2_K-GPTQ-GGUF](https://huggingface.co/SirWildPino/gemma-4-26B-A4B-it-IQ2_K-GPTQ-GGUF), with the MTP head |
 | Quality | KL divergence to Q8_0 14% lower than UD-Q2_K_XL on chat, 11% on raw text (P6.5); 0.928 on the 502-item task evals, against 0.920 for UD-Q2_K_XL and 0.934 for UD-Q3_K_XL (P6.3) |
 | Speed on the Surface | decode ×1.03 plain and ×1.08 with MTP, prefill ×1.03, against UD-Q2_K_XL (P6.5) |
 | Engines | `psl` (after `tools/psw_convert.py`); ik_llama.cpp. Stock llama.cpp has no IQ2_K. |
 
 The measurements are in [bench/RESULTS.md](../bench/RESULTS.md), P6.1–P6.5.
+
+The steps below rebuild the file from unsloth's GGUFs; to just run the model, download it.
 
 ## What you need
 

@@ -62,8 +62,10 @@ What did not work, or was left out:
 ## Running it
 
 Requirements: Windows on ARM64, LLVM clang and the MSVC ARM64 libraries, Python 3.12 with numpy and llama.cpp's
-`gguf-py`. You also need the model: the GGUF of the final model, or unsloth's UD-Q2_K_XL file, plus Gemma 4's MTP
-head as GGUF. [docs/07-model.md](docs/07-model.md) says where the final model comes from and how to rebuild it.
+`gguf-py`. The model and Gemma 4's MTP head are on Hugging Face,
+[SirWildPino/gemma-4-26B-A4B-it-IQ2_K-GPTQ-GGUF](https://huggingface.co/SirWildPino/gemma-4-26B-A4B-it-IQ2_K-GPTQ-GGUF);
+put both GGUF files in `models\`. [docs/07-model.md](docs/07-model.md) says how the model was made and how to rebuild
+it.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File build.ps1          # build\psl.exe
@@ -116,4 +118,4 @@ Or one prompt from the command line: `powershell -File tools\psl.ps1 -Prompt "..
 
 The code is MIT licensed ([LICENSE](LICENSE)); parts derived from other projects are listed in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The model weights are not part of this repository: Gemma 4 and its
-MTP head are Google's, under the Apache 2.0 license.
+MTP head are Google's, under the Apache 2.0 license, and so is the published model.
