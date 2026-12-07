@@ -58,7 +58,7 @@ npm install --prefix C:\Develop\ext\opencode2 @opencode/cli     # or set PSL_OPE
 - Compaction: by default 2.x compacts at the context minus max(15%, 16k) tokens, 16.8k of the 32k here, and starts
   writing the summary in the background at fractions of that (~12k). With one local model that background request
   takes the KV cache from the session, so every later step prefilled its whole history again (7–11k tokens). The
-  config sets `compaction.buffer` to `10%` (compaction at ~29.5k) and `background` to `false`. The summary uses the
+  config sets `compaction.buffer` to 7768 tokens (compaction at 25k, leaving room for a long step) and `background` to `false`. The summary uses the
   main model on purpose: the same thinking settings keep the cached prompt, while the model without thinking would
   prefill the whole conversation again (`<|think|>` opens the system turn and the old reasoning is dropped). If a
   step still overflows, the server's error says "exceeds the available context size", which 2.x reads as an

@@ -4,7 +4,7 @@
   "update": "disable",
   "share": "disabled",
   "compaction": {
-    "buffer": "10%",
+    "buffer": 7768,
     "background": false
   },
   "providers": {
