@@ -911,6 +911,16 @@ short steps.
 - In a session every step reuses all but what the previous step added: 7–10k-token prompts prefilled in 0.3–3 s,
   13–20 tokens/s of generation at that depth.
 
+## Gate G5 — verdict (2026-12-07)
+
+**Signed off: working.** The server has been in daily use as the backend of the OpenCode coding agent since
+2026-12-03 (OpenCode 1.19 and 2.4, real projects), with the IQ2_K GPTQ model of P6.5 since 2026-12-05. That is four
+days rather than the planned week; the sign-off is the user's call on that use. No crash in that time. The use
+found three server bugs, each fixed and documented: reasoning dropped from earlier turns (P5.3, `keep_reasoning`),
+OpenCode 2's `reasoning_effort` overriding an explicit `enable_thinking`, and reasoning after a tool response
+returned as answer text, which broke the cache reuse and could loop (`extras/opencode/README.md`). The final numbers
+come from one script, `tools/final_bench.py` (P5.2).
+
 ## Phase 6
 
 ### P6.1 — IQ2_KS expert gate/up (2026-12-02)

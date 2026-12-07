@@ -111,6 +111,9 @@ document re-asked in 2.0 s instead of 23.6). MTP at 32k gains little over plain 
 about an hour: G2 top-1 97.5% (llama.cpp's own 97.8%), G3 ×1.86 llama.cpp with MTP cool (×1.58 hot), G4 prefill
 ×3.09, 32k TTFT 320 s, decode at 32k 81% of empty context cool (92% hot). The week of daily use is open.
 
+**Gate G5 — signed off 2026-12-07** ([bench/RESULTS.md](../bench/RESULTS.md)): four days of daily use as the backend
+of the OpenCode coding agent, no crashes; the three server bugs it found are fixed.
+
 ## Phase 6 — Only if time allows
 
 - Hexagon NPU for prefill.
