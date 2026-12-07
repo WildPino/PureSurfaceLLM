@@ -7,6 +7,8 @@ cool) cannot be compared with a later run. Each round instead runs, back to back
    default 3 drafts / p 0.85 and the 32k draft vocabulary.
 
     python tools/g3_bench.py [--rounds 10] [--cool 90] [--llama C:/Develop/ext/llama.cpp/build/bin/llama-bench.exe]
+                             [--psl-model models/<name>]   (psl's .psw without the extension; llama.cpp keeps the
+                                                           UD-Q2_K_XL baseline file)
 
 With --cool S each engine starts after S seconds of idle time and the order alternates from round to round, so that
 both are measured from the same (cool) state: without it, a short llama-bench run can stay cool while the longer psl
@@ -37,8 +39,8 @@ def llama_tg(llama, threads):
     return sum(ts[-3:]) / 3
 
 
-def psl_ab(ids, threads):
-    cmd = [os.path.join(ROOT, "build", "psl.exe"), "-m", MODEL + ".psw", "--tokens-file", ids, "-n", "256", "--text",
+def psl_ab(ids, threads, model=MODEL):
+    cmd = [os.path.join(ROOT, "build", "psl.exe"), "-m", model + ".psw", "--tokens-file", ids, "-n", "256", "--text",
            "-r", "4", "-t", str(threads), "--ab", "--mtp", HEAD]
     if os.path.exists(VOCAB):
         cmd += ["--draft-vocab", VOCAB, "--draft-n", "32768"]
@@ -59,6 +61,7 @@ def main():
     ap.add_argument("--llama-threads", type=int, default=8)
     ap.add_argument("--threads", type=int, default=10)
     ap.add_argument("--cool", type=float, default=0)
+    ap.add_argument("--psl-model", default=MODEL)
     args = ap.parse_args()
     tmp = tempfile.mkdtemp()
     ids = []
@@ -73,7 +76,7 @@ def main():
         res = {}
         for eng in (("llama", "psl") if r % 2 == 0 or not args.cool else ("psl", "llama")):
             time.sleep(args.cool)
-            res[eng] = llama_tg(args.llama, args.llama_threads) if eng == "llama" else psl_ab(ids[k], args.threads)
+            res[eng] = llama_tg(args.llama, args.llama_threads) if eng == "llama" else psl_ab(ids[k], args.threads, args.psl_model)
         lt, (plain, mtp) = res["llama"], res["psl"]
         r_plain.append(plain / lt)
         r_mtp.append(mtp / lt)

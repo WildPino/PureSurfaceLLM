@@ -2,10 +2,11 @@
 sum of x_j^2 over its routed tokens and their count: what gptq_quant.py needs (the layer correlation and the expert
 diagonals, see gptq_study.py).
 
-  python calib_stats.py PSL.exe MODEL.psw TOK chats.txt files.txt OUT.npz [-t 6]
+  python calib_stats.py PSL.exe MODEL.psw TOK chats.txt files.txt OUT.npz [-t 6] [--root NAME=DIR ...]
 
 chats.txt: conversations separated by a line "\\x00" (calib_gen.py --format); files.txt: one source file per line
-(code and docs), of which at most PER_FILE tokens are taken from the middle. Every piece is tokenized with psl
+(code and docs), of which at most PER_FILE tokens are taken from the middle. --root NAME=DIR maps a path that starts
+with NAME/ to DIR (calib/files.txt, the list used for P6.5, names repo/, ik_llama.cpp/ and python3.12/). Every piece is tokenized with psl
 --tokenize (a BOS first), the pieces are packed into sequences of up to SEQ tokens, and each sequence is run through
 psl --stats (batched prefill, idle priority); the statistics file is read and deleted.
 """
@@ -31,13 +32,16 @@ def tokenize(psl, tok, text, tmp):
     return [int(x) for x in out.strip().split(",")]
 
 
-def pieces(psl, tok, chats_path, files_path, tmp):
+def pieces(psl, tok, chats_path, files_path, tmp, roots=None):
     rng = random.Random(0)
     res = []
     for c in open(chats_path, encoding="utf-8").read().split("\n\x00\n"):
         if c.strip():
             res.append(("chat", tokenize(psl, tok, c, tmp)[:SEQ]))
     for path in [l.strip() for l in open(files_path, encoding="utf-8") if l.strip()]:
+        head, _, rest = path.partition("/")
+        if roots and head in roots:
+            path = os.path.join(roots[head], rest)
         text = open(path, encoding="utf-8", errors="replace").read()
         ids = tokenize(psl, tok, text, tmp)
         if len(ids) > PER_FILE:
@@ -62,8 +66,9 @@ def pack(ps):
 def main():
     psl, model, tok, chats, files, out = sys.argv[1:7]
     threads = sys.argv[sys.argv.index("-t") + 1] if "-t" in sys.argv else "6"
+    roots = dict(sys.argv[i + 1].split("=", 1) for i, a in enumerate(sys.argv) if a == "--root")
     tmp = tempfile.mkdtemp(prefix="psl-stats-")
-    ps = pieces(psl, tok, chats, files, tmp)
+    ps = pieces(psl, tok, chats, files, tmp, roots)
     n_chat = sum(len(i) for k, i in ps if k == "chat")
     n_file = sum(len(i) for k, i in ps if k == "file")
     seqs = pack(ps)

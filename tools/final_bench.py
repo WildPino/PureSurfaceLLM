@@ -1,6 +1,11 @@
 """All the gate numbers in one run: correctness against llama.cpp, decode, prefill and long context.
 
     python tools/final_bench.py [--rounds 4] [--cool 60] [--skip-long] [--only G2,G3] [--out bench/raw/final.md]
+                                [--model models/<name>] [--ref models/<name>.gguf]
+
+--model is psl's model (.psw without the extension, default UD-Q2_K_XL). llama.cpp's decode and prefill baseline
+stays the UD-Q2_K_XL file; for G2 it scores --ref, the same weights as --model in a format stock llama.cpp reads
+(for the IQ2_K models, their exact Q6_K rewrite from tools/iq2_to_q6k.py).
 
 1. Tokenizer: psl --tokenize against llama.cpp's tokenizer on the repo's documents (ids must be identical).
 2. G2, correctness: a greedy psl run on a fixed chat prompt gives a 600+-token sequence (ref/g2gen-seq.txt, made
@@ -22,7 +27,9 @@ import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MODEL = os.path.join(ROOT, "models", "gemma-4-26B-A4B-it-UD-Q2_K_XL")
+BASE = os.path.join(ROOT, "models", "gemma-4-26B-A4B-it-UD-Q2_K_XL")
+MODEL = BASE  # psl's model, set by --model
+REF = BASE + ".gguf"  # llama.cpp's file for G2, set by --ref
 PSL = os.path.join(ROOT, "build", "psl.exe")
 DUMP = os.path.join(ROOT, "build", "llama-dump.exe")
 PY = sys.executable
@@ -40,7 +47,7 @@ def psl_tokenize(text_path):
 
 
 def llama_tokenize(text_path, out):
-    run([DUMP, "-m", MODEL + ".gguf", "-f", text_path, "--raw", "--tokens", "--tokens-out", out], check=True)
+    run([DUMP, "-m", BASE + ".gguf", "-f", text_path, "--raw", "--tokens", "--tokens-out", out], check=True)
     return open(out).read().replace("\n", ",").strip(",").split(",")
 
 
@@ -81,7 +88,7 @@ def g2(tmp, lines):
     fa, nofa, mine = (os.path.join(tmp, n) for n in ("g2-fa.txt", "g2-nofa.txt", "g2-psl.txt"))
     for out, extra in ((fa, []), (nofa, ["--no-fa"])):
         # 8 threads, as the references of P2.1: llama.cpp's results change with the thread count
-        p = run([DUMP, "-m", MODEL + ".gguf", "--tokens-in", seq, "--no-dump", "-t", "8"] + extra)
+        p = run([DUMP, "-m", REF, "--tokens-in", seq, "--no-dump", "-t", "8"] + extra)
         write(out, p.stdout + p.stderr)
     p = run([PSL, "-m", MODEL + ".psw", "--tokens-file", seq, "-n", "0", "--batch-check"])
     write(mine, p.stdout)
@@ -94,14 +101,16 @@ def g2(tmp, lines):
 
 
 def g3(rounds, cool, lines):
-    p = run([PY, os.path.join(ROOT, "tools", "g3_bench.py"), "--rounds", str(rounds), "--cool", str(cool)],
+    p = run([PY, os.path.join(ROOT, "tools", "g3_bench.py"), "--rounds", str(rounds), "--cool", str(cool),
+             "--psl-model", MODEL],
             check=True)
     lines.append("- G3, decode (llama.cpp tg128 vs psl, same thermal state):")
     lines += ["  " + l for l in p.stdout.splitlines() if l.startswith("|") or l.startswith("mean")]
 
 
 def g4(rounds, cool, lines):
-    p = run([PY, os.path.join(ROOT, "tools", "g4_bench.py"), "--rounds", str(rounds), "--cool", str(cool)],
+    p = run([PY, os.path.join(ROOT, "tools", "g4_bench.py"), "--rounds", str(rounds), "--cool", str(cool),
+             "--psl-model", MODEL],
             check=True)
     lines.append("- G4, prefill (llama.cpp pp512 vs psl, 512 tokens):")
     lines += ["  " + l for l in p.stdout.splitlines() if l.startswith("|") or l.startswith("mean")]
@@ -158,11 +167,17 @@ def main():
     ap.add_argument("--rounds", type=int, default=4)
     ap.add_argument("--cool", type=float, default=60)
     ap.add_argument("--skip-long", action="store_true")
+    ap.add_argument("--model", default=BASE)
+    ap.add_argument("--ref", default=BASE + ".gguf")
     ap.add_argument("--only", default="", help="comma-separated steps to run: tokenizer,G2,G3,G4,long")
     ap.add_argument("--out", default=os.path.join(ROOT, "bench", "raw", time.strftime("final-%Y%m%d-%H%M.md")))
     args = ap.parse_args()
+    global MODEL, REF
+    MODEL, REF = os.path.abspath(args.model), os.path.abspath(args.ref)
     tmp = tempfile.mkdtemp()
-    lines = [f"# Final numbers, {time.strftime('%Y-%m-%d %H:%M')}", ""]
+    lines = [f"# Final numbers, {time.strftime('%Y-%m-%d %H:%M')}", "",
+             f"psl: `{os.path.relpath(MODEL, ROOT)}.psw`; G2 reference: `{os.path.relpath(REF, ROOT)}`; "
+             f"llama.cpp decode/prefill baseline: `{os.path.relpath(BASE, ROOT)}.gguf`.", ""]
     steps = [("tokenizer", lambda: tokenizer_check(tmp, lines)), ("G2", lambda: g2(tmp, lines)),
              ("G3", lambda: g3(args.rounds, args.cool, lines)), ("G4 prefill", lambda: g4(args.rounds, args.cool, lines))]
     if not args.skip_long:

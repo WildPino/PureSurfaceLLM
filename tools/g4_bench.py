@@ -9,7 +9,9 @@ back in: for psl that takes up to three passes over the prompt (P4.2), hence the
 The order alternates from one round to the next. With --cool S each engine starts after S seconds of idle time, so that
 both are measured from the same (cool) thermal state instead of whatever the previous run left.
 
-    python tools/g4_bench.py [--rounds 6] [--cool 90]
+    python tools/g4_bench.py [--rounds 6] [--cool 90] [--psl-model models/<name>]   (psl's .psw without the
+                                                                                 extension; llama.cpp keeps the
+                                                                                 UD-Q2_K_XL baseline file)
 """
 import argparse
 import os
@@ -31,8 +33,8 @@ def llama_pp(llama, threads):
     return sum(ts) / len(ts)
 
 
-def psl_pp(ids, threads):
-    p = subprocess.run([os.path.join(ROOT, "build", "psl.exe"), "-m", MODEL + ".psw", "--tokens-file", ids, "-n", "1",
+def psl_pp(ids, threads, model=MODEL):
+    p = subprocess.run([os.path.join(ROOT, "build", "psl.exe"), "-m", model + ".psw", "--tokens-file", ids, "-n", "1",
                         "-q", "-r", "5", "-t", str(threads)], capture_output=True, check=True)
     ts = [float(x) for x in re.findall(r"prompt: \d+ tokens in [\d.]+ s \(([\d.]+) t/s\)",
                                        p.stderr.decode("utf-8", "replace"))]
@@ -46,6 +48,7 @@ def main():
     ap.add_argument("--llama", default="C:/Develop/ext/llama.cpp/build/bin/llama-bench.exe")
     ap.add_argument("--threads", type=int, default=10)
     ap.add_argument("--cool", type=float, default=0)
+    ap.add_argument("--psl-model", default=MODEL)
     args = ap.parse_args()
     ids = os.path.join(tempfile.mkdtemp(), "p512.txt")
     with open(os.path.join(ROOT, "ref", "g2gen-seq.txt")) as f:
@@ -59,7 +62,7 @@ def main():
         res = {}
         for eng in (("llama", "psl") if r % 2 == 0 else ("psl", "llama")):
             time.sleep(args.cool)
-            res[eng] = llama_pp(args.llama, args.threads) if eng == "llama" else psl_pp(ids, args.threads)
+            res[eng] = llama_pp(args.llama, args.threads) if eng == "llama" else psl_pp(ids, args.threads, args.psl_model)
         lt, pt = res["llama"], res["psl"]
         ratios.append(pt / lt)
         print(f"| {r + 1} | {lt:.1f} | {pt:.1f} | ×{pt / lt:.2f} |", flush=True)
