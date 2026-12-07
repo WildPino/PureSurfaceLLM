@@ -21,7 +21,7 @@ before uploading:
 ## Steps
 
 1. Create a write token at https://huggingface.co/settings/tokens.
-2. Install the client and log in (it asks for the token):
+2. Install the client (`hf` 2.x; the commands below were checked with 2.6.0) and log in (it asks for the token):
 
    ```powershell
    pip install -U huggingface_hub
@@ -31,7 +31,7 @@ before uploading:
 3. Create the repository and upload. The GGUF upload resumes if it is interrupted; run the same command again.
 
    ```powershell
-   hf repo create WildPino/gemma-4-26B-A4B-it-IQ2_K-GPTQ-GGUF --repo-type model
+   hf repos create WildPino/gemma-4-26B-A4B-it-IQ2_K-GPTQ-GGUF --repo-type model
    hf upload WildPino/gemma-4-26B-A4B-it-IQ2_K-GPTQ-GGUF extras\huggingface\README.md README.md
    hf upload WildPino/gemma-4-26B-A4B-it-IQ2_K-GPTQ-GGUF models\mtp-gemma-4-26B-A4B-it-Q4_0.gguf mtp-gemma-4-26B-A4B-it-Q4_0.gguf
    hf upload WildPino/gemma-4-26B-A4B-it-IQ2_K-GPTQ-GGUF models\gemma-4-26B-A4B-it-UD-Q2_K_XL-K-GPTQ.gguf gemma-4-26B-A4B-it-UD-Q2_K_XL-K-GPTQ.gguf
